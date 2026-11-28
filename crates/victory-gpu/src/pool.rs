@@ -407,6 +407,49 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Compact occupancy and fragmentation snapshot of a 64 MiB pool, separating
+/// immediately reusable free ranges from resting pieces (`REST = 2500 ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolSummary {
+    pub(crate) blocks: u64,
+    pub(crate) total: u64,
+    pub(crate) held: u64,
+    pub(crate) free: u64,
+    pub(crate) resting: u64,
+    pub(crate) ranges: u64,
+    pub(crate) largest: u64,
+    pub(crate) wide: u64,
+    pub(crate) empty: u64,
+}
+
+impl PoolSummary {
+    fn from_census(c: Census, held_override: Option<u64>) -> Self {
+        let total = c.blocks * BLOCK;
+        let held = held_override.unwrap_or_else(|| total.saturating_sub(c.free).saturating_sub(c.resting));
+        PoolSummary {
+            blocks: c.blocks,
+            total,
+            held,
+            free: c.free,
+            resting: c.resting,
+            ranges: c.ranges,
+            largest: c.largest,
+            wide: c.wide,
+            empty: c.empty,
+        }
+    }
+}
+
+/// Low-overhead 5-second telemetry snapshot of the texture and staging pools.
+pub(crate) fn summaries() -> Option<(PoolSummary, PoolSummary)> {
+    if !on() {
+        return None;
+    }
+    let tex = PoolSummary::from_census(lock(&TEXTURES).census(), Some(HELD.load(Ordering::Relaxed)));
+    let stg = PoolSummary::from_census(lock(&STAGING).census(), None);
+    Some((tex, stg))
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
@@ -918,6 +961,8 @@ mod tests {
         let c = pool.census();
         assert_eq!((c.resting, c.free, c.ranges, c.largest, c.wide), (0, BLOCK / 2, 1, BLOCK / 2, BLOCK / 2));
         assert_eq!(c.full, [0, 0, 1, 0]);
+        let s = PoolSummary::from_census(c, None);
+        assert_eq!((s.blocks, s.total, s.held, s.free, s.resting, s.ranges, s.largest, s.wide, s.empty), (1, BLOCK, BLOCK / 2, BLOCK / 2, 0, 1, BLOCK / 2, BLOCK / 2, 0));
     }
 
     #[test]

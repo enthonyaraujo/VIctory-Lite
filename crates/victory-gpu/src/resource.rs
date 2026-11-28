@@ -2959,6 +2959,23 @@ fn host_texture(
     host_texture_as(desc, state, clear, false)
 }
 
+/// Whether `host_texture_as` may sub-allocate the texture from the 64 MiB
+/// texture pool (`crate::pool`). Reserved textures (`VICTORY_LEVELS_ON_DEMAND=1`)
+/// must bypass the pool so `CreateReservedResource` actually runs; placing them
+/// in a pool heap makes `GetResourceTiling` report 0 tiles, drops the pooled
+/// piece into the 2.5 s resting queue, and triggers an immediate full-size
+/// fallback allocation (checkerboard fragmentation and zero tiled savings).
+#[cfg(any(windows, test))]
+fn use_texture_pool(
+    reserved: bool,
+    title_fills: bool,
+    sample_count: u32,
+    has_clear: bool,
+    readable_layout: bool,
+) -> bool {
+    !reserved && title_fills && sample_count <= 1 && !has_clear && readable_layout
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -3023,11 +3040,14 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
-        && d.sample_count <= 1
-        && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    // in no texel). Reserved textures bypass the pool (`use_texture_pool`).
+    if use_texture_pool(
+        reserved,
+        fills(desc),
+        d.sample_count,
+        clear_value.is_some(),
+        texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor()),
+    )
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture(
@@ -5268,6 +5288,36 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn reserved_textures_bypass_the_texture_pool() {
+        assert!(!use_texture_pool(true, true, 1, false, true));
+        assert!(use_texture_pool(false, true, 1, false, true));
+        assert!(!use_texture_pool(false, false, 1, false, true));
+        assert!(!use_texture_pool(false, true, 4, false, true));
+        assert!(!use_texture_pool(false, true, 1, true, true));
+        assert!(!use_texture_pool(false, true, 1, false, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reserved_texture_is_tiled_even_with_texture_pool_on() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // 1024x1024 BC7, 11 levels, 64 KiB console tiling (matches streamed world textures).
+        let words: [u32; 14] = [3, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in ResourceDesc layout.
+        let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let before = crate::pool::summaries().map(|(t, _)| (t.held, t.resting));
+        let tex = host_texture_as(&desc, 0, std::ptr::null(), true).expect("reserved texture created");
+        let tiled = crate::tiles::Tiled::make(&host.device, &tex, u32::from(desc.mip_levels));
+        assert!(tiled.is_some(), "reserved texture must remain CreateReservedResource when pool is enabled");
+        drop(tiled);
+        drop(tex);
+        let after = crate::pool::summaries().map(|(t, _)| (t.held, t.resting));
+        assert_eq!(before, after, "reserved texture must not allocate or drop a texture-pool piece");
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases

@@ -1380,6 +1380,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -1419,6 +1420,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -6303,6 +6305,39 @@ mod tests {
         for at in [0, 12, 20] {
             assert_eq!(q.due_and_census(at).1, q.census(at));
         }
+    }
+
+    /// Leaving the post-upload recheck state into `partly` or `later` must
+    /// clear the old fingerprint so the slot does not repeatedly warn against
+    /// a stale pre-change hash on later passes.
+    #[test]
+    fn partly_and_later_clear_stale_recheck_fingerprint() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        q.written(2, 1, 0, false);
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w1, w2) = (write(&q, 1), write(&q, 2));
+        q.recheck(1, w1, 5, (0x1_0000, 192_512), 0xdead_beef, 1, 2);
+        q.recheck(2, w2, 5, (0x2_0000, 192_512), 0xfeed_face, 1, 2);
+        assert!(q.checked(1).is_some() && q.checked(2).is_some());
+
+        q.partly(1, w1, 6, 65_536);
+        assert_eq!(q.checked(1), None);
+        assert_eq!(q.mapped(1), 65_536);
+        let (due, _) = q.due_and_census(6);
+        let (order, known) = due.ordered(16);
+        let pos1 = order.iter().position(|&(slot, _)| slot == 1).unwrap();
+        let pos2 = order.iter().position(|&(slot, _)| slot == 2).unwrap();
+        assert_eq!(known[pos1], None);
+        assert!(known[pos2].is_some());
+
+        q.later(2, w2, 6, 16);
+        assert_eq!(q.checked(2), None);
+        let (due, _) = q.due_and_census(20);
+        let (_, known) = due.ordered(16);
+        assert!(known.iter().all(Option::is_none));
+        let c = q.census(20);
+        assert_eq!((c[2], c[3], c[5]), (1, 1, 0));
     }
 
     /// Slots held back for lack of room on the card are not handed out

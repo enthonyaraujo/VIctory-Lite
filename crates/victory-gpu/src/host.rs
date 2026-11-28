@@ -9904,8 +9904,9 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
+                let vram = host().and_then(|h| h.video_memory());
                 if let Some([budget, used, blocks, buffers, targets, line]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    crate::resource::room_terms(vram)
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
@@ -9914,6 +9915,49 @@ impl Meter {
                          {line} MB ({:.1} % of a budget of {budget} MB): {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
+                    );
+                }
+                if let Some(mem) = crate::residency::host_memory_snapshot() {
+                    let (ws, private) = panel::process_memory();
+                    let [_, _, shared_budget, shared_used] = vram.unwrap_or_default();
+                    tracing::info!(
+                        "host memory: physical free {}/{} MiB (load {}%), commit free {}/{} MiB, process working_set={} MiB \
+                         private={} MiB, shared VRAM {}/{} MiB, staging={} MiB, buffer_mirrors={} MiB, pressure={} critical={}",
+                        mem.phys_free >> 20,
+                        mem.phys_total >> 20,
+                        mem.load_percent,
+                        mem.commit_free >> 20,
+                        mem.commit_total >> 20,
+                        ws >> 20,
+                        private >> 20,
+                        shared_used >> 20,
+                        shared_budget >> 20,
+                        crate::texture::live_staging_bytes() >> 20,
+                        crate::shadow::live_span_bytes() >> 20,
+                        mem.pressured,
+                        mem.critical,
+                    );
+                }
+                if let Some((tex, stg)) = crate::pool::summaries()
+                    && (tex.blocks > 0 || stg.blocks > 0)
+                {
+                    tracing::info!(
+                        "pool state: textures {} blocks ({} MiB), {} MiB held, {} MiB free now in {} ranges (largest {} KiB, \
+                         {} MiB >= 1 MiB), {} MiB resting, {} empty; staging {} blocks ({} MiB, {} MiB held, {} MiB free, {} MiB resting)",
+                        tex.blocks,
+                        tex.total >> 20,
+                        tex.held >> 20,
+                        tex.free >> 20,
+                        tex.ranges,
+                        tex.largest >> 10,
+                        tex.wide >> 20,
+                        tex.resting >> 20,
+                        tex.empty,
+                        stg.blocks,
+                        stg.total >> 20,
+                        stg.held >> 20,
+                        stg.free >> 20,
+                        stg.resting >> 20,
                     );
                 }
                 let [looks, mapped, same, staged, all, made, views] =

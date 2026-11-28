@@ -3629,7 +3629,12 @@ impl State {
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
-                let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
+                let memory = if again.is_none() && heap_recheck() {
+                    let viewed = (first > 0).then(|| crate::texture::title_span(resource, first)).flatten();
+                    recheck_span(crate::texture::staged_memory(resource), viewed)
+                } else {
+                    None
+                };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
             rest(6, || crate::texture::unstage(resource));
@@ -5956,6 +5961,19 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
     span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
 }
 
+/// Span of title memory to fingerprint for post-upload recheck: when a view
+/// starts past level 0 (e.g. `first_level=3` while `held_only()` is off under
+/// `VICTORY_LEVELS_ON_DEMAND=1`), clamp to the viewed levels' span so packed
+/// neighboring textures in unheld larger-mip addresses do not trigger spurious
+/// re-uploads.
+fn recheck_span(staged: Option<(u64, u64)>, viewed: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (staged, viewed) {
+        (Some((at, len)), Some((v_at, v_len))) if at == v_at => Some((at, len.min(v_len))),
+        (Some(span), _) => Some(span),
+        (None, viewed) => viewed,
+    }
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -5985,6 +6003,21 @@ mod tests {
         assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
         // Spent: nothing (the run stops at its first slot).
         assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn recheck_span_clamps_to_viewed_mip_range() {
+        use super::recheck_span;
+        // Full staging span (e.g. levels_on_demand -> first=0, 192 KiB) clamped to viewed first_level=3 span (16 KiB).
+        assert_eq!(recheck_span(Some((0x54c508000, 192_512)), Some((0x54c508000, 16_384))), Some((0x54c508000, 16_384)));
+        // When held_only() already trimmed staged length smaller than viewed, keep staged length.
+        assert_eq!(recheck_span(Some((0x54c508000, 8_192)), Some((0x54c508000, 16_384))), Some((0x54c508000, 8_192)));
+        // first == 0 passes viewed = None: staged span is preserved unchanged.
+        assert_eq!(recheck_span(Some((0x54c508000, 192_512)), None), Some((0x54c508000, 192_512)));
+        // Fallback when staged is missing (e.g. uploaded ahead without local staging entry).
+        assert_eq!(recheck_span(None, Some((0x54c508000, 16_384))), Some((0x54c508000, 16_384)));
+        // Mismatched base addresses never mix lengths.
+        assert_eq!(recheck_span(Some((0x1000, 192_512)), Some((0x2000, 16_384))), Some((0x1000, 192_512)));
     }
 
     #[test]

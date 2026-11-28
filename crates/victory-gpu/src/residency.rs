@@ -135,6 +135,30 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
+/// System physical RAM and virtual commit snapshot for periodic telemetry.
+pub(crate) struct HostMemorySnapshot {
+    pub(crate) phys_free: u64,
+    pub(crate) phys_total: u64,
+    pub(crate) commit_free: u64,
+    pub(crate) commit_total: u64,
+    pub(crate) load_percent: u32,
+    pub(crate) pressured: bool,
+    pub(crate) critical: bool,
+}
+
+pub(crate) fn host_memory_snapshot() -> Option<HostMemorySnapshot> {
+    let status = memory_status()?;
+    Some(HostMemorySnapshot {
+        phys_free: status.ullAvailPhys,
+        phys_total: status.ullTotalPhys,
+        commit_free: status.ullAvailPageFile,
+        commit_total: status.ullTotalPageFile,
+        load_percent: status.dwMemoryLoad,
+        pressured: pressured(),
+        critical: critical_commit(),
+    })
+}
+
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
