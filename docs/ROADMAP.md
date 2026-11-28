@@ -11,7 +11,7 @@
 ### Stage 00 — Project Creation & Structuring (`Etapa 00`)
 - Create independent repository `enthonyaraujo/VIctory-Lite` preserving full Git history, `GPL-3.0-or-later` license, and upstream attribution.
 - Configure `origin`, `upstream`, and temporary `old-fork` remotes.
-- Establish `main` / `develop` / `feat/*` branching workflow.
+- Establish a streamlined development workflow exclusively on `main`.
 - Update user-facing project identity, documentation (`README.md`, `docs/ROADMAP.md`, `docs/optimization/ETAPA-00-SETUP.md`), and audit GitHub Actions workflows.
 
 ### Stage 01 — Diagnostics, Instrumentation & Stabilization (`Etapa 01`)
