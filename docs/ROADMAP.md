@@ -20,9 +20,9 @@
 - Add low-overhead telemetry for host RAM/commit/shared VRAM and texture pool fragmentation.
 - Implement minimal, evidence-backed stability fixes (correctness first; interactive A/B validation required before declaring stabilization complete).
 
-### Stage 02 — RAM & VRAM Optimization (`Etapa 02`)
-- Reduce host RAM and commit pressure on 16 GB systems (reactive command allocator trimming, staging/mirror budgets, shared-VRAM spill prevention).
-- Optimize VRAM budget allocation between render targets, card buffer copies, and textures on 4–8 GB GPUs.
+### Stage 02 — RAM & VRAM Optimization (`Etapa 02`) — *Completed (experimental opt-in)*
+- Stage 02.2 makes adaptive memory experimental (`VICTORY_ADAPTIVE_MEMORY=1` opt-in; unset or `0` selects conventional allocation). Required-transfer error propagation and validation before queue submission apply in both modes.
+- Controlled D3D12 A/B validation (29/11/2026) confirmed `-120 MiB` scratch/private/shared VRAM under fixed high pressure, `-52%` to `-97.2%` fewer buffer creations, and `24/24` integrity/staging/OOM checks passing; `VICTORY_ADAPTIVE_MEMORY` remains **disabled by default** pending paired in-scene A/B validation, mixed-load peak refinement (`+16.6/+20.0 MiB`), and long-session stability tests. See [ETAPA-02-GERENCIAMENTO-MEMORIA.md](optimization/ETAPA-02-GERENCIAMENTO-MEMORIA.md), [ETAPA-02.1-VALIDACAO.md](optimization/ETAPA-02.1-VALIDACAO.md), and [ETAPA-02.2-ESTABILIZACAO.md](optimization/ETAPA-02.2-ESTABILIZACAO.md).
 
 ### Stage 03 — Adaptive Texture Management & Streaming (`Etapa 03`)
 - Improve texture queue admission, priority scheduling, and bindless slot eviction/mip demotion under tight VRAM budgets.

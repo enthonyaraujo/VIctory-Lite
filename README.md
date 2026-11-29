@@ -24,7 +24,7 @@ Most compatibility-layer development has focused on high-end desktop hardware (3
 
 ## Experimental Status & Performance Goals
 
-> **Experimental software:** VIctory-Lite is in active early development (Stage 00 — project setup). No new performance gains beyond the upstream baseline have been validated yet.
+> **Experimental software:** VIctory-Lite is in active early development (Stages 00–02 completed in experimental scope). The adaptive memory policy (`VICTORY_ADAPTIVE_MEMORY=1`) is **disabled by default (opt-in)** while paired in-scene A/B validation remains pending. No new in-game FPS gains beyond the upstream baseline have been validated yet.
 
 - **Long-term goal:** Reach, if technically feasible, **30 real, stable FPS** on the reference hardware **without relying on Frame Generation** and without excessive visual degradation.
 - **Methodology:** Controlled A/B testing, low-overhead telemetry, and evidence-backed changes. FPS gains achieved by dropping geometry or missing textures are not considered valid optimizations.
@@ -84,6 +84,8 @@ Logs are written to `%LOCALAPPDATA%\victory\logs\`, and saves/data to `%LOCALAPP
 
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Staged optimization roadmap (Stage 00 to Stage 08).
 - [docs/optimization/ETAPA-00-SETUP.md](docs/optimization/ETAPA-00-SETUP.md) — Stage 00 project setup and repository audit report.
+- [docs/optimization/ETAPA-01-DIAGNOSTICO.md](docs/optimization/ETAPA-01-DIAGNOSTICO.md) — Stage 01 diagnostics, residency fixes, and telemetry report.
+- [docs/optimization/ETAPA-02.2-ESTABILIZACAO.md](docs/optimization/ETAPA-02.2-ESTABILIZACAO.md) — Stage 02 adaptive memory stabilization and controlled A/B validation (`VICTORY_ADAPTIVE_MEMORY`, opt-in).
 - [docs/architecture.md](docs/architecture.md) — Architecture of the compatibility layer.
 - [docs/README-foxhound.md](docs/README-foxhound.md) — Upstream foxhound technical README.
 - [docs/findings.md](docs/findings.md) — Upstream performance measurements.
