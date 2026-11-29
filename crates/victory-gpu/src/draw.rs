@@ -1003,6 +1003,7 @@ impl Tells<'_> {
         let host = self.host;
         if !queue_batch() {
             rest(0, || match what {
+                Told::StagingDeferred => host.texture_slot_staging_deferred(index, write, crate::frame::current()),
                 Told::Done(again) => host.texture_slot_done(index, write, again),
                 Told::Recheck(due, at, print, looks, uploaded) => {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
@@ -3558,6 +3559,10 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
+                if crate::residency::adaptive() && !crate::residency::upload_refused() {
+                    tells.tell(index, write, Told::StagingDeferred);
+                    continue;
+                }
                 break;
             }
             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -4714,7 +4719,9 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            if list.recording_status() >= 0 {
+                                host.make_null(index);
+                            }
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);

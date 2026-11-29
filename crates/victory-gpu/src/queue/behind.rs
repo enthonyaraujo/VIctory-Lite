@@ -874,6 +874,7 @@ fn room(queued: u64) {
 
 /// What a submission of `lists` is in the line.
 fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+    crate::list::check_recordings(lists);
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.

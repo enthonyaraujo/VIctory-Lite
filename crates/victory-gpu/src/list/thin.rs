@@ -884,6 +884,79 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    #[test]
+    fn async_allocation_failure_across_parts() {
+        const CASE: &str = "VICTORY_TEST_ASYNC_OOM";
+        let Ok(case) = std::env::var(CASE) else {
+            if crate::host::host().is_none() { return }
+            for case in ["recover", "persistent", "queued", "reset"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "list::thin::tests::async_allocation_failure_across_parts", "--nocapture"])
+                    .env("VICTORY_THIN", "1").env("VICTORY_LATE_WAIT", "3")
+                    .env_remove("VICTORY_GPU_TIMING").env("VICTORY_ADAPTIVE_MEMORY", "0")
+                    .env(CASE, case).output().unwrap();
+                assert_eq!(output.status.code(), Some(if matches!(case, "persistent" | "queued") { 86 } else { 0 }),
+                    "{case}: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        };
+        assert!(on() && crate::queue::cuts());
+        let null = std::ptr::null();
+        let mut title = super::super::boxed(0, null, true);
+        let list: This = std::ptr::from_mut(&mut *title).cast();
+        title.thin.begin(0, null);
+        let caller = std::thread::current().id();
+        assert!(super::super::external(list, Box::new(move |host| {
+            assert_ne!(caller, std::thread::current().id());
+            host.first_use(123); // ensure the wait cuts a nonempty recording
+            false
+        })));
+        wait_value(list, 0, 8, 0);
+        let recover = case == "recover";
+        let queued = case == "queued";
+        let (resume, submitted_to_queue) = std::sync::mpsc::channel();
+        assert!(super::super::external(list, Box::new(move |host| {
+            if queued {
+                submitted_to_queue.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+            }
+            let oom = windows::Win32::Foundation::E_OUTOFMEMORY;
+            let mut attempts = 0;
+            let result = host.required(|| crate::residency::recover_transfer(|| {
+                attempts += 1;
+                if recover && attempts == 2 { Ok(()) }
+                else { Err(windows::core::Error::from_hresult(oom)) }
+            }, || 4096, |_| {}));
+            assert_eq!((attempts, result.is_some()), (2, recover));
+            false
+        })));
+        if queued || case == "persistent" {
+            crate::host::on_failure(|why| {
+                assert!(why.contains("0x8007000e"));
+                assert_eq!(std::thread::current().name(), Some("victory-submit"));
+                assert_eq!(crate::host::submissions().0, 0);
+                std::process::exit(86)
+            });
+        }
+        if queued {
+            crate::queue::test_submit_and_drain(list, || resume.send(()).unwrap());
+            panic!("submission returned after persistent allocation failure");
+        }
+        let recording = submitted(&[list]);
+        recording[0].wait();
+        let back = recording[0].back();
+        assert!(super::super::cut_list(back));
+        assert_eq!(super::super::recording_status(back), if recover { S_OK } else {
+            windows::Win32::Foundation::E_OUTOFMEMORY.0
+        });
+        if case == "reset" {
+            // The failed recording was inspected but never queued.
+            drop(recording);
+            title.thin.begin(0, null);
+        }
+        crate::queue::test_submit_and_drain(list, || {});
+        assert!(crate::host::submissions().0 > 0);
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]

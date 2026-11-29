@@ -141,7 +141,7 @@ impl Back {
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
+pub(crate) fn record(list: &crate::host::HostList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
@@ -177,7 +177,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = list.required_readback(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -192,7 +192,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }

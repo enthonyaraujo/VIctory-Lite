@@ -1063,6 +1063,8 @@ pub(crate) fn tabled_reread() -> bool {
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
+    /// Last frame in which the staging pool deferred this slot.
+    staging_retry: Option<u64>,
     /// The frame from which the slot is due.
     due: u64,
     /// The frame it was written in.
@@ -1240,7 +1242,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { staging_retry: None, due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1287,7 +1289,9 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.looks > 0 || w.mapped > 0 {
+                if let Some(tried) = w.staging_retry {
+                    due.staging.push((tried, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                } else if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
                     due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
@@ -1319,6 +1323,7 @@ pub(crate) enum Told {
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
+    StagingDeferred,
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
@@ -1326,6 +1331,7 @@ pub(crate) enum Told {
 /// [`TextureQueue::checked`] says of them, and of the others.
 #[derive(Default)]
 struct Due {
+    staging: Vec<(u64, u32, u64, Option<Checked>)>,
     again: Vec<(u64, u32, u64, Option<Checked>)>,
     fresh: Vec<(u64, u32, u64)>,
 }
@@ -1340,7 +1346,7 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
+        let Due { mut again, mut fresh, mut staging } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
@@ -1357,6 +1363,27 @@ impl Due {
         }
         order.truncate(max);
         known.resize(order.len(), None);
+        if !staging.is_empty() {
+            staging.sort_unstable_by_key(|&(frame, slot, _, _)| (frame, slot));
+            // Alternate the least recently retried slots with ordinary work.
+            // A retry with an incompatible footprint cannot monopolize the pass.
+            let mut regular = order.into_iter().zip(known);
+            let mut retries = staging.into_iter().map(|(_, slot, write, known)| ((slot, write), known));
+            let count = max.min(regular.len() + retries.len());
+            let mut order = Vec::with_capacity(count);
+            let mut known = Vec::with_capacity(count);
+            while order.len() < count {
+                let item = if order.len().is_multiple_of(2) {
+                    retries.next().or_else(|| regular.next())
+                } else {
+                    regular.next().or_else(|| retries.next())
+                };
+                let Some((slot, check)) = item else { break };
+                order.push(slot);
+                known.push(check);
+            }
+            return (order, known);
+        }
         (order, known)
     }
 }
@@ -1374,10 +1401,18 @@ impl TextureQueue {
         }
     }
 
+    fn defer_staging(&mut self, index: u32, write: u64, frame: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.staging_retry = Some(frame);
+            w.due = frame.saturating_add(1);
+        }
+    }
+
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            w.staging_retry = None;
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
             w.checked = (0, 0, 0, 0, 0);
@@ -1396,6 +1431,7 @@ impl TextureQueue {
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
+            w.staging_retry = None;
             w.due = w.due.max(due);
             self.held.insert(index, write);
         }
@@ -1419,6 +1455,7 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
+            w.staging_retry = None;
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
             w.checked = (0, 0, 0, 0, 0);
         }
@@ -1431,6 +1468,7 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
+            w.staging_retry = None;
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
@@ -1450,7 +1488,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { staging_retry: None, due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2376,6 +2414,7 @@ impl HostHeap {
         let mut textures = self.queue(super::queue_site::TELL);
         for (index, write, frame, what) in told.drain(..) {
             match what {
+                Told::StagingDeferred => textures.defer_staging(index, write, frame),
                 Told::Done(again) => {
                     textures.note_served(index, write, frame);
                     match again {
@@ -2413,6 +2452,10 @@ impl HostHeap {
             .filter(|(_, w)| w.due <= frame)
             .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
             .collect()
+    }
+
+    pub(crate) fn texture_slot_staging_deferred(&self, index: u32, write: u64, frame: u64) {
+        self.queue(super::queue_site::TELL).defer_staging(index, write, frame);
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -6229,6 +6272,22 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    #[test]
+    fn staging_retries_rotate_and_a_rewritten_slot_loses_its_claim() {
+        let mut q = TextureQueue::default();
+        for index in 0..5 { q.written(index, 0, 0, false); }
+        let first = q.due(0, 5);
+        for &(index, write) in &first[..3] { q.defer_staging(index, write, 0); }
+        let due = q.due(1, 2);
+        assert!(first[..3].contains(&due[0]));
+        assert!(first[3..].contains(&due[1]));
+        q.defer_staging(due[0].0, due[0].1, 1);
+        assert_ne!(q.due(2, 1)[0], due[0]);
+        q.written(due[0].0, 2, 0, false);
+        q.defer_staging(due[0].0, due[0].1, 3);
+        assert!(q.slots[&due[0].0].staging_retry.is_none());
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

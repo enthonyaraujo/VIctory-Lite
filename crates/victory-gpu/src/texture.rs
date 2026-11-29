@@ -647,6 +647,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    crate::pool::cancel_staging(resource);
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
@@ -786,10 +787,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    let key = upload_key(resource, first);
+    if !list.first_use(key) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    let new_resource = list.first_use(resource as usize);
+    if !new_resource && staged_from(resource) <= first {
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
@@ -797,7 +800,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let speculative = PICKING.get().is_some() && !BAKING.get();
+    let Some(staging) = staging(resource, &copy, first, (!speculative).then_some(list)) else {
+        if speculative {
+            list.retry_texture_use(key, new_resource.then_some(resource as usize));
+        }
         return;
     };
     UPLOAD_STAGED.set(true);
@@ -2116,7 +2123,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
-fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, required: Option<&HostList>) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
@@ -2170,17 +2177,25 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
-        None => {
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total, (resource as usize, copy.serial)) {
+        Err(()) => {
+            crate::residency::STAGING_POSTPONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::residency::note_staging_deferred();
+            return None;
+        }
+        Ok(Some((piece, buffer, base, data))) => (Some(piece), buffer, base, data),
+        Ok(None) => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
-            if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
+            if speculative
+                && (!crate::residency::allow_staging_growth(false) || crate::residency::upload_refused())
             {
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = match required {
+                Some(list) => list.required_upload(host, total)?,
+                None => host.upload_buffer(total)?,
+            };
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

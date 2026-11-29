@@ -611,6 +611,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             behind::submit(this, lists);
             return;
         }
+        crate::list::check_recordings(lists);
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -1302,6 +1303,17 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
 
 static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_submit_and_drain(list: This, enqueued: impl FnOnce()) {
+    let mut queue = std::ptr::null();
+    let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+    assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut queue), S_OK);
+    execute(queue, 1, &list);
+    enqueued();
+    behind::drain();
+    release(queue);
+}
 
 #[cfg(test)]
 mod tests {

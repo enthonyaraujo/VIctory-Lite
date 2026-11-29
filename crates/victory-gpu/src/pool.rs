@@ -36,6 +36,7 @@ const SPARE_KEPT: usize = 64;
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
@@ -51,14 +52,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    let staging_limit = if crate::residency::critical_commit() {
+        0
+    } else if pressure || crate::residency::idle_pressure_level() >= 2 {
+        1
+    } else {
+        limit
+    };
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
     }
     if stats_on() {
@@ -196,11 +198,21 @@ struct Block<B> {
     since: u64,
 }
 
+struct StagingWait {
+    key: (usize, u64),
+    bytes: u64,
+    last_try: u64,
+}
+
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    resting_bytes: u64,
+    // FIFO by first denial. Resource address plus host generation distinguishes
+    // replacements. Entries own no GPU memory.
+    waiting: VecDeque<StagingWait>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -209,13 +221,95 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            resting_bytes: 0,
+            waiting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_staging(len, align, now, SPARE, false, make).ok().flatten()
+    }
+
+    fn admit_staging(
+        &mut self, key: (usize, u64), bytes: u64, now: u64, spare: usize,
+        pressured_prefetch: bool, make: impl FnMut() -> Option<B>,
+    ) -> Result<Option<(Piece, B, bool)>, ()> {
+        // A superseded generation, changed footprint, or abandoned prefetch
+        // loses its claim. A live retry renews its lease without jumping ahead.
+        self.waiting.retain(|w| {
+            now.saturating_sub(w.last_try) <= 30_000
+                && (w.key.0 != key.0 || (w.key == key && w.bytes == bytes && pressured_prefetch))
+        });
+        if !pressured_prefetch || bytes == 0 || bytes > BLOCK / 2 {
+            return self.take_staging(bytes, 512, now, spare, pressured_prefetch, make);
+        }
+        let mut reserved = None;
+        if !self.waiting.is_empty() {
+            self.reclaim(now, spare.max(1), false);
+            // All staging offsets and lengths are multiples of 512. Skip
+            // waiters that do not fit any contiguous free range this time.
+            let largest = self.blocks.iter().flatten()
+                .flat_map(|b| b.free.0.values().copied()).max().unwrap_or(0);
+            if let Some(wait) = self.waiting.iter().find(|w| w.bytes <= largest)
+                && wait.key != key
+            {
+                let len = wait.bytes;
+                reserved = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+                    block.as_mut()?.free.take(len, 512).map(|start| (i, start, len))
+                });
+            }
+        }
+        let piece = if let Some((i, start, len)) = reserved {
+            // A logical reservation lasts only while the pool mutex is held.
+            // Younger requests can still consume other compatible space.
+            let found = self.take_ripe(bytes, 512, now, Ripe::ALL, spare, None::<fn() -> Option<B>>);
+            self.blocks[i].as_mut().unwrap().free.give(start, len);
+            found
+        } else {
+            self.take_staging(bytes, 512, now, spare, true, make).ok().flatten()
+        };
+        if piece.is_none() {
+            if let Some(last) = self.waiting.iter_mut().find(|w| w.key == key) {
+                last.last_try = now;
+            } else {
+                self.waiting.push_back(StagingWait { key, bytes, last_try: now });
+            }
+        } else {
+            self.waiting.retain(|w| w.key != key);
+        }
+        piece.map(Some).ok_or(())
+    }
+
+    fn take_staging(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        spare: usize,
+        speculative_pressure: bool,
+        make: impl FnMut() -> Option<B>,
+    ) -> Result<Option<(Piece, B, bool)>, ()> {
+        if speculative_pressure && self.resting_bytes >= BLOCK {
+            // Update the backlog before gating growth, even for requests too
+            // large for the pool. The caller would otherwise commit separately.
+            self.reclaim(now, spare.max(1), false);
+        }
+        let defer = speculative_pressure && self.resting_bytes >= BLOCK;
+        let found = self.take_ripe(len, align, now, Ripe::ALL, spare, (!defer).then_some(make));
+        if found.is_none() && defer {
+            Err(())
+        } else {
+            Ok(found)
+        }
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -226,14 +320,17 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
+        spare: usize,
+        mut make: Option<impl FnMut() -> Option<B>>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        // One newly empty block can immediately serve this allocation even
+        // when the next idle sweep must release every empty block.
+        self.reclaim(now, spare.max(1), false);
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -256,7 +353,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let memory = self.grow(now, make.as_mut()?)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -270,7 +367,8 @@ impl<B: Clone> Pool<B> {
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
             if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
+                && let Some(make) = make.as_mut()
+                && let Some(memory) = self.grow(now, make)
             {
                 self.add(memory, ripe.started);
             }
@@ -305,11 +403,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.resting_bytes += piece.len;
         self.resting.push_back((now + REST, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
+    #[cfg(test)]
     fn rested(&mut self, now: u64) {
         self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
     }
@@ -320,6 +420,7 @@ impl<B: Clone> Pool<B> {
             && ready <= now
         {
             self.resting.pop_front();
+            self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
@@ -364,7 +465,7 @@ impl<B: Clone> Pool<B> {
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
         }
-        c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
+        c.resting = self.resting_bytes;
         c
     }
 }
@@ -563,25 +664,44 @@ impl Drop for StagingPiece {
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !on() {
-        return None;
+/// that buffer, and its mapping.
+pub(crate) type StagingAllocation = (StagingPiece, ID3D12Resource, u64, *mut u8);
+
+pub(crate) fn cancel_staging(resource: usize) {
+    if crate::residency::adaptive() {
+        lock(&STAGING).waiting.retain(|w| w.key.0 != resource);
     }
-    // Copies from a buffer begin at multiples of 512.
+}
+
+/// An error defers speculative work. Ok(None) allows dedicated fallback.
+pub(crate) fn staging(
+    host: &crate::host::Host,
+    bytes: u64,
+    key: (usize, u64),
+) -> Result<Option<StagingAllocation>, ()> {
+    if !on() {
+        return Ok(None);
+    }
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let spare = if crate::residency::adaptive() { &STAGING_SPARES } else { &SPARES };
+    let make = || {
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    };
+    let allocation = lock(&STAGING).admit_staging(
+        key,
+        bytes,
+        now(),
+        spare.load(Ordering::Relaxed),
+        speculative && crate::residency::idle_pressure_level() >= 2,
+        make,
+    )?;
+    let Some((piece, memory, again)) = allocation else { return Ok(None) };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -591,7 +711,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Ok(Some((owned, memory.0, piece.start, data)))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -865,8 +985,7 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let make = || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -886,7 +1005,16 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe(
+        info.SizeInBytes,
+        info.Alignment.max(1),
+        now(),
+        Ripe::now(),
+        SPARES.load(Ordering::Relaxed),
+        Some(make),
+    )?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -991,6 +1119,114 @@ mod tests {
     }
 
     #[test]
+    fn oldest_compatible_prefetch_progresses_with_continuous_arrivals() {
+        let mut pool = Pool::new(1);
+        for epoch in 0..240 {
+            let now = 2 * epoch * REST;
+            let old = (epoch as usize + 1, 1);
+            for _ in 0..2 {
+                let p = pool.admit_staging((0, 1), BLOCK / 2, now, 1, true, || Some(1)).unwrap().unwrap().0;
+                pool.give(p, now);
+            }
+            assert!(pool.admit_staging(old, BLOCK / 2, now, 1, true, || Some(1)).is_err());
+            let expiry = now + REST;
+            // Try two newer requests before the old one. Only one may pass.
+            let young = pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, || Some(1)).unwrap().unwrap().0;
+            assert!(pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, || Some(1)).is_err());
+            let served = pool.admit_staging(old, BLOCK / 2, expiry, 1, true, || Some(1)).unwrap().unwrap().0;
+            assert_ne!(served.start, young.start);
+            pool.give(young, expiry);
+            pool.give(served, expiry);
+            // Advance to the next burst with both halves safely reusable.
+        }
+    }
+
+    #[test]
+    fn staging_reserves_only_compatible_ranges_and_expires_abandoned_claims() {
+        let mut pool = Pool::new(1);
+        let pieces: Vec<_> = (0..4).map(|_| pool.take(BLOCK / 4, 512, 0, || Some(1)).unwrap().0).collect();
+        for i in [0, 2] { pool.give(pieces[i], 0); }
+        pool.waiting.push_back(StagingWait { key: (1, 1), bytes: BLOCK / 2, last_try: 0 });
+        pool.waiting.push_back(StagingWait { key: (2, 1), bytes: BLOCK / 4, last_try: 0 });
+        let young = pool.admit_staging((3, 1), BLOCK / 4, REST, 1, true, || None).unwrap().unwrap().0;
+        let old = pool.admit_staging((2, 1), BLOCK / 4, REST, 1, true, || None).unwrap().unwrap().0;
+        assert_ne!(old.start, young.start);
+        pool.give(young, REST);
+        pool.give(old, REST);
+        assert!(pool.admit_staging((4, 1), BLOCK / 4, 31_000, 1, true, || None).unwrap().is_some());
+        assert!(pool.waiting.is_empty());
+    }
+
+    #[test]
+    fn sustained_arrivals_can_overtake_pending_staging_until_pressure_eases() {
+        let mut pool = Pool::new(1);
+        // Two new half-blocks arrive before the old speculative request on
+        // every expiry. This tests admission order, independently of GPU time.
+        for epoch in 0..=240 {
+            let now = epoch * REST;
+            for _ in 0..2 {
+                let (piece, _, _) = pool.take_staging(BLOCK / 2, 1, now, 1, true, || Some(1)).unwrap().unwrap();
+                pool.give(piece, now);
+            }
+            assert!(pool.take_staging(BLOCK / 2, 1, now, 1, true, || Some(1)).is_err());
+        }
+        assert_eq!(pool.blocks(), 1);
+        // Relaxing pressure admits the pending request even with a full quarantine.
+        assert!(pool.take_staging(BLOCK / 2, 1, 240 * REST, 1, false, || Some(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn staging_backlog_gates_only_new_speculative_blocks() {
+        for pressured in [false, true] {
+            let mut pool = Pool::new(8);
+            let mut pieces = Vec::new();
+            for _ in 0..3 {
+                pieces.push(pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap().0);
+            }
+            pool.give(pieces[0], 0);
+            pool.give(pieces[1], 0);
+            let mut take = |now, speculative| {
+                pool.take_staging(BLOCK / 2, 1, now, 1, pressured && speculative, || Some(1))
+            };
+            assert!(take(1, true).unwrap().is_some()); // free half of the second block
+            assert_eq!(take(1, true).is_err(), pressured);
+            assert!(take(1, false).unwrap().is_some()); // essential work
+            assert!(take(REST, true).unwrap().is_some());
+            assert_eq!(pool.resting_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn speculative_burst_reuses_quarantine_after_it_matures() {
+        for pressure in [false, true] {
+            let mut pool = Pool::new(8);
+            let mut deferred = Vec::new();
+            for i in 0..32 {
+                match pool.admit_staging((i, 1), BLOCK / 2, 0, 1, pressure, || Some(1)) {
+                    Ok(Some((p, _, _))) => pool.give(p, 0),
+                    Err(()) => deferred.push(i),
+                    _ => panic!("unexpected allocation miss"),
+                }
+            }
+            assert_eq!(
+                pool.resting_bytes,
+                if pressure { BLOCK } else { 16 * BLOCK }
+            );
+            // Drain every outstanding request, including the last partial batch.
+            for (i, id) in deferred.into_iter().enumerate() {
+                let now = (1 + i as u64 / 2) * REST;
+                let (p, _, _) = pool
+                    .admit_staging((id, 1), BLOCK / 2, now, 1, true, || Some(1))
+                    .unwrap()
+                    .unwrap();
+                pool.give(p, now);
+            }
+            assert!(pool.waiting.is_empty());
+            assert_eq!(pool.blocks(), if pressure { 1 } else { 16 });
+        }
+    }
+
+    #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
         let mut pool = Pool::new(STAGING_KEPT);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
@@ -1057,7 +1293,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, SPARE, Some(make)).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -1073,7 +1309,12 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(
+            pool.take_ripe(BLOCK, 65536, 0, at(8, 7), SPARE, Some(make))
+                .unwrap()
+                .1,
+            5
+        );
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
@@ -1108,12 +1349,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, (1, 1)).unwrap().unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, (1, 1)).unwrap().unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());

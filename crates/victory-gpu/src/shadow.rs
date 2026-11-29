@@ -1332,8 +1332,10 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+    let reusable = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    let mut v = match reusable {
+        Some(bytes) => bytes,
         None => Vec::with_capacity(n),
     };
     v.clear();
@@ -1358,22 +1360,89 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    let gone = excess_snapshots(
+        &mut pool,
+        crate::residency::idle_pressure_level(),
+        snapshots_kept(),
+    );
     drop(pool);
     drop(gone);
+}
+
+// Under pressure skip oversized buffers so smaller allocations can still fit.
+fn excess_snapshots(pool: &mut Vec<Vec<u8>>, pressure: u8, count: usize) -> Vec<Vec<u8>> {
+    if pressure >= 3 {
+        return std::mem::take(pool);
+    }
+    let mut left: usize = match pressure {
+        0 => 512 << 20,
+        1 => 256 << 20,
+        _ => 64 << 20,
+    };
+    let mut kept = 0;
+    let mut gone = Vec::new();
+    pool.retain_mut(|v| {
+        if kept < count
+            && (pressure != 0 || gone.is_empty())
+            && (v.capacity() <= left || (pressure == 0 && kept == 0))
+        {
+            left = left.saturating_sub(v.capacity());
+            kept += 1;
+            true
+        } else {
+            gone.push(std::mem::take(v));
+            false
+        }
+    });
+    gone
+}
+
+pub(crate) fn trim_idle_snapshots() {
+    if let Ok(mut pool) = POOL.try_lock() {
+        let gone = excess_snapshots(
+            &mut pool,
+            crate::residency::idle_pressure_level(),
+            snapshots_kept(),
+        );
+        drop(pool);
+        drop(gone);
+    }
+}
+
+/// Called only after a driver OOM. Never wait for a snapshot owner.
+pub(crate) fn release_idle_snapshots() -> usize {
+    let Ok(mut pool) = POOL.try_lock() else {
+        return 0;
+    };
+    let gone = std::mem::take(&mut *pool);
+    drop(pool);
+    let bytes = gone.iter().map(Vec::capacity).sum::<usize>();
+    drop(gone);
+    crate::residency::OOM_SNAPSHOT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    bytes
+}
+
+#[cfg(test)]
+mod idle_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_returns_respect_count_and_critical_trim_only_drains_idle_storage() {
+        let mut idle = vec![vec![37u8; 4096]];
+        let live = idle.pop().unwrap();
+        for _ in 0..10_000 {
+            idle.push(Vec::with_capacity(4096));
+            drop(excess_snapshots(&mut idle, 1, 8));
+            assert!(idle.len() <= 8);
+        }
+        let released = excess_snapshots(&mut idle, 3, 8);
+        assert_eq!(released.iter().map(Vec::capacity).sum::<usize>(), 8 * 4096);
+        assert!(idle.is_empty());
+        assert!(live.iter().all(|&b| b == 37));
+    }
 }
 
 const NOT_WATCHED: u8 = 2;

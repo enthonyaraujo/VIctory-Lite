@@ -20,9 +20,34 @@ static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
+// Cumulative since process start, separately from actual driver failures.
+pub(crate) static STAGING_POSTPONED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static INVALID_RECORDING_REQUESTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static OOM_SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+    }
+}
+
+/// Report every driver failure. Retry only when recovery released real idle
+/// capacity; other HRESULTs (including device removal) go straight back.
+pub(crate) fn recover_transfer<T>(
+    mut allocate: impl FnMut() -> windows::core::Result<T>,
+    release: impl FnOnce() -> usize,
+    mut report: impl FnMut(&windows::core::Error),
+) -> windows::core::Result<T> {
+    match allocate() {
+        Err(e) => {
+            report(&e);
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && release() > 0 {
+                allocate().inspect_err(report)
+            } else {
+                Err(e)
+            }
+        }
+        success => success,
     }
 }
 
@@ -95,6 +120,44 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+pub(crate) fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_MEMORY").is_some_and(|v| v == "1"))
+}
+
+// Sampled by the submission sweep. Sizes idle storage, new scratch chunks
+// and speculative pool growth; required allocations can use every level.
+static IDLE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn idle_pressure(previous: u8, physical: u64, commit: u64, video: Option<[u64; 4]>) -> u8 {
+    let headroom = physical.min(commit);
+    let [local, used, shared, nonlocal] = video.unwrap_or_default();
+    let above = |usage: u64, budget: u64, percent: u32| {
+        budget != 0 && u128::from(usage) * 100 >= u128::from(budget) * u128::from(percent)
+    };
+    if headroom <= GIB || (previous >= 3 && headroom < 1536 * MIB) {
+        3
+    } else if headroom <= 2 * GIB
+        || (previous >= 2 && headroom < 3 * GIB)
+        || above(nonlocal, shared, if previous >= 2 { 85 } else { 95 })
+    {
+        2
+    } else if physical <= 3 * GIB
+        || commit <= 4 * GIB
+        || (previous >= 1 && (physical < 5 * GIB || commit < 6 * GIB))
+        || above(used, local, if previous >= 1 { 80 } else { 90 })
+        || above(nonlocal, shared, if previous >= 1 { 70 } else { 80 })
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn idle_pressure_level() -> u8 {
+    IDLE_PRESSURE.load(Ordering::Relaxed)
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -104,10 +167,18 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
-pub(crate) fn refresh() {
+pub(crate) fn refresh(video: Option<[u64; 4]>) {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    if adaptive() {
+        let previous = IDLE_PRESSURE.load(Ordering::Relaxed);
+        let next = idle_pressure(previous, physical, commit, video);
+        IDLE_PRESSURE.store(next, Ordering::Relaxed);
+        if next != previous {
+            tracing::info!(previous, next, "idle memory cache pressure changed");
+        }
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -185,6 +256,55 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falling_budget_and_host_headroom_have_separate_recovery_margins() {
+        let state = |previous, shared| {
+            idle_pressure(previous, 8 * GIB, 8 * GIB, Some([100, 50, shared, 80]))
+        };
+        assert_eq!(state(0, 120), 0);
+        assert_eq!(state(0, 100), 1);
+        assert_eq!(state(1, 80), 2);
+        assert_eq!(state(2, 90), 2);
+        assert_eq!(state(2, 100), 1);
+        assert_eq!(state(1, 120), 0);
+        assert_eq!(idle_pressure(0, GIB, 8 * GIB, None), 3);
+        assert_eq!(idle_pressure(3, 1400 * MIB, 8 * GIB, None), 3);
+        assert_eq!(idle_pressure(3, 2 * GIB, 8 * GIB, None), 2);
+        assert_eq!(idle_pressure(0, 8 * GIB, 8 * GIB, Some([0, 20, 0, 20])), 0);
+    }
+
+    #[test]
+    fn recovery_reports_every_failure_and_only_retries_after_reclaim() {
+        use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+        for (code, freed, recovers, expected) in [
+            (E_OUTOFMEMORY, 0, false, 1),
+            (E_OUTOFMEMORY, 4096, true, 2),
+            (E_OUTOFMEMORY, 4096, false, 2),
+            (E_FAIL, 4096, false, 1),
+        ] {
+            let mut calls = 0;
+            let mut errors = 0;
+            let result = recover_transfer(
+                || {
+                    calls += 1;
+                    if recovers && calls == 2 {
+                        Ok(42)
+                    } else {
+                        Err(windows::core::Error::from_hresult(code))
+                    }
+                },
+                || {
+                    assert_eq!(code, E_OUTOFMEMORY);
+                    freed
+                },
+                |_| errors += 1,
+            );
+            assert_eq!(calls, expected);
+            assert_eq!(errors, calls - i32::from(recovers));
+            assert_eq!(result.ok(), recovers.then_some(42));
+        }
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

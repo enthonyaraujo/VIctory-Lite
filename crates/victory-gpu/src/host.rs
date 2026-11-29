@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
@@ -452,11 +452,15 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::residency::refresh();
+    let video = host().and_then(|h| h.video_memory());
+    crate::residency::refresh(video);
+    if crate::residency::idle_pressure_level() > 0 {
+        crate::shadow::trim_idle_snapshots();
+    }
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1299,6 +1303,7 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    recording_error: std::sync::atomic::AtomicI32,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -2310,26 +2315,52 @@ impl<T> Spare<T> {
 }
 
 /// Scratch chunks no list holds.
+static UPLOAD_FAILURES: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_CREATED: AtomicU64 = AtomicU64::new(0);
+// Scratch chunks only: requests reaching the allocator, errors returned,
+// completed creations, stock hits and final destructions, respectively.
+static SCRATCH_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        SCRATCH_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+fn take_chunk(host: &Host, size: u64, min_bytes: u64, pressured: bool) -> windows::core::Result<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // Use the smallest compatible class, at most twice the requested
+        // capacity, so a tiny allocation cannot pin a 4 MiB chunk.
+        let found = spare.take(size).map(|chunk| (chunk, size)).or_else(|| {
+            if !crate::residency::adaptive() || (min_bytes == size && !pressured) {
+                return None;
+            }
+            let max_bytes = if pressured { size.saturating_mul(2) } else { size };
+            let capacity = spare.kept.iter().map(|(_, n)| *n)
+                .filter(|&n| n >= min_bytes && n <= max_bytes).min()?;
+            spare.take(capacity).map(|chunk| (chunk, capacity))
+        });
+        if let Some((chunk, capacity)) = found {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(capacity, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            SCRATCH_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return Ok((chunk, capacity));
+        }
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    SCRATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let (buffer, data) = host.mapped_upload(size).inspect_err(|_| {
+        SCRATCH_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    })?;
+    SCRATCH_COUNTS[2].fetch_add(1, Ordering::Relaxed);
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
-    })
+    Ok((Chunk { buffer, data: data as usize }, size))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -2349,6 +2380,20 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 } else {
                     SPARE_MOST
                 };
+                // Make room for frequently reused small chunks even when a
+                // preceding low-pressure phase filled the stock with large ones.
+                if crate::residency::adaptive() && size <= limit && spare.bytes + size > limit
+                    && let Some(at) = spare.kept.iter().position(|(_, n)| *n > size)
+                {
+                    let (old, bytes) = spare.kept.remove(at);
+                    spare.bytes -= bytes;
+                    spare.low = spare.low.min(spare.bytes);
+                    ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+                    freed.push(old);
+                }
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -4616,6 +4661,7 @@ impl Host {
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                recording_error: Default::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
@@ -6001,6 +6047,17 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // ExecuteCommandLists has no HRESULT. If a caller ignored a failed
+        // Close (or asynchronous translation failed), never execute a partial recording.
+        if let Some(error) = runs
+            .iter()
+            .map(|list| list.recording_status())
+            .find(|&hr| hr < 0)
+        {
+            fail(format_args!(
+                "submission of an incomplete recording after allocation error {error:#010x}"
+            ));
+        }
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6953,6 +7010,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.recording_error.store(0, Ordering::Release);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -7315,7 +7373,7 @@ impl HostList {
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self, target) {
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -7692,13 +7750,48 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    pub(crate) fn recording_status(&self) -> i32 {
+        self.recording_error.load(Ordering::Acquire)
+    }
+
+    // Recording calls such as CopyTextureRegion are void. Preserve the first
+    // required allocation failure for Close; Reset starts a new recording.
+    pub(crate) fn required<T>(&self, allocation: impl FnOnce() -> windows::core::Result<T>) -> Option<T> {
+        if self.recording_status() < 0 {
+            crate::residency::INVALID_RECORDING_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        allocation()
+            .inspect_err(|e| {
+                let _ = self.recording_error.compare_exchange(
+                    0,
+                    e.code().0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            })
+            .ok()
+    }
+
+    pub(crate) fn required_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.required(|| host.mapped_upload(size))
+    }
+
+    pub(crate) fn required_readback(&self, host: &Host, size: u64) -> Option<ID3D12Resource> {
+        self.required(|| host.transfer_allocation(size, false, || host.try_read_back_buffer(size)))
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 {
+            self.required(|| host.try_shared_buffer(size))?
+        } else {
+            self.required_upload(host, size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -7707,7 +7800,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
+        let (buffer, at, data) = self.required(|| self.scratch_at_pressure(len, crate::residency::idle_pressure_level()))?;
         // SAFETY: a live buffer.
         Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
     }
@@ -7715,7 +7808,8 @@ impl HostList {
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
+        let (buffer, at, data) = self
+            .required(|| self.scratch_at_pressure(len, crate::residency::idle_pressure_level()))?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
         Some((buffer, gpu, data))
@@ -7724,14 +7818,26 @@ impl HostList {
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let host = host()?;
+        if self.recording_status() < 0 {
+            return None;
+        }
+        self.scratch_at_pressure(len, crate::residency::idle_pressure_level())
+            .ok()
+    }
+
+    fn scratch_at_pressure(
+        &self,
+        len: u64,
+        pressure: u8,
+    ) -> windows::core::Result<(ID3D12Resource, u64, *mut u8)> {
+        let host = host().ok_or_else(windows::core::Error::empty)?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = host.mapped_upload(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
-            return Some((buffer, 0, data));
+            return Ok((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7744,14 +7850,18 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
+            let size = if pressure >= 2 {
+                len.next_power_of_two().clamp(SCRATCH_FIRST, size)
+            } else {
+                size
+            };
+            s.chunks.push(take_chunk(host, size, len, pressure >= 2)?);
             s.used = 0;
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        Ok((buffer, at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -7997,6 +8107,16 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// A speculative upload recorded no copy. Roll back just the keys this
+    /// attempt inserted; a preceding write into the same resource still counts.
+    pub(crate) fn retry_texture_use(&self, key: usize, new_resource: Option<usize>) {
+        let mut deferred = self.deferred();
+        deferred.textures.remove(&key);
+        if let Some(resource) = new_resource {
+            deferred.textures.remove(&resource);
+        }
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
@@ -8090,7 +8210,8 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let (chunk, size) =
+            self.required(|| take_chunk(host().ok_or_else(windows::core::Error::empty)?, size, size, false))?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
@@ -9507,10 +9628,15 @@ impl Host {
         &self.queue
     }
 
-    /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.transfer_allocation(size, false, || self.try_read_back_buffer(size))
+            .ok()
+    }
+
+    fn try_read_back_buffer(&self, size: u64) -> windows::core::Result<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -9540,16 +9666,43 @@ impl Host {
                 &mut buffer,
             )
         };
-        match made {
-            Ok(()) => buffer,
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
-                None
-            }
-        }
+        made?;
+        buffer.ok_or_else(windows::core::Error::empty)
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_upload(size).ok()
+    }
+
+    fn mapped_upload(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        self.transfer_allocation(size, true, || {
+            self.try_upload_buffer(size)
+                .inspect(|_| { UPLOAD_CREATED.fetch_add(1, Ordering::Relaxed); })
+                .inspect_err(|_| { UPLOAD_FAILURES.fetch_add(1, Ordering::Relaxed); })
+        })
+    }
+
+    fn transfer_allocation<T>(
+        &self,
+        size: u64,
+        upload: bool,
+        allocate: impl FnMut() -> windows::core::Result<T>,
+    ) -> windows::core::Result<T> {
+        crate::residency::recover_transfer(
+            allocate,
+            crate::shadow::release_idle_snapshots,
+            |error| {
+                crate::residency::allocation_error(error);
+                if upload {
+                    tracing::warn!(%error, size, "no upload buffer");
+                } else {
+                    tracing::warn!(%error, size, "no read-back buffer");
+                }
+            },
+        )
+    }
+
+    fn try_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9594,14 +9747,8 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
-                None
-            }
-        }
+        made?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 }
 
@@ -9922,7 +10069,7 @@ impl Meter {
                     let [_, _, shared_budget, shared_used] = vram.unwrap_or_default();
                     tracing::info!(
                         "host memory: physical free {}/{} MiB (load {}%), commit free {}/{} MiB, process working_set={} MiB \
-                         private={} MiB, shared VRAM {}/{} MiB, staging={} MiB, buffer_mirrors={} MiB, pressure={} critical={}",
+                         private={} MiB, shared VRAM {}/{} MiB, staging={} MiB, buffer_mirrors={} MiB, pressure={} critical={} idle_pressure={} staging_postponed={} invalid_required_requests={} oom_snapshot_bytes={} scratch_attempts_failures_creations_reuses_drops={:?} upload_attempts_failures_ready={:?}",
                         mem.phys_free >> 20,
                         mem.phys_total >> 20,
                         mem.load_percent,
@@ -9936,6 +10083,12 @@ impl Meter {
                         crate::shadow::live_span_bytes() >> 20,
                         mem.pressured,
                         mem.critical,
+                        crate::residency::idle_pressure_level(),
+                        crate::residency::STAGING_POSTPONED.load(Ordering::Relaxed),
+                        crate::residency::INVALID_RECORDING_REQUESTS.load(Ordering::Relaxed),
+                        crate::residency::OOM_SNAPSHOT_BYTES.load(Ordering::Relaxed),
+                        SCRATCH_COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed)),
+                        [&MADE[0], &UPLOAD_FAILURES, &UPLOAD_CREATED].map(|c| c.load(Ordering::Relaxed)),
                     );
                 }
                 if let Some((tex, stg)) = crate::pool::summaries()
@@ -10884,17 +11037,25 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.try_shared_buffer(size).ok()
+    }
+
+    fn try_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::shared()
         {
-            return Some(made);
+            return Ok(made);
         }
-        self.shared_buffer_now(size)
+        self.make_shared_buffer(size)
     }
 
     /// [`Host::shared_buffer`], made now.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.make_shared_buffer(size).ok()
+    }
+
+    fn make_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10943,13 +11104,8 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
-            }
-        }
+        made.inspect_err(|e| tracing::warn!(error = %e, size, "no shared buffer"))?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
@@ -12196,3 +12352,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+#[cfg(test)]
+#[path = "host/memory_tests.rs"]
+mod adaptive_memory_tests;

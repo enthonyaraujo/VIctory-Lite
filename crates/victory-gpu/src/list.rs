@@ -775,11 +775,27 @@ extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+#[cfg(windows)]
+pub(crate) fn recording_status(this: This) -> HRESULT {
+    // SAFETY: live submitted list, the recording thread is done with it.
+    let Some(list) = (unsafe { this.cast::<List>().as_ref() }) else { return S_OK };
+    list.earlier.iter().map(|part| &part.host).chain(list.host.iter())
+        .map(|host| host.recording_status()).find(|&hr| hr < 0).unwrap_or(S_OK)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_recordings(lists: &[This]) {
+    if let Some(hr) = lists.iter().map(|&list| recording_status(list)).find(|&hr| hr < 0) {
+        crate::host::fail(format_args!("submission of an incomplete recording after allocation error {hr:#010x}"));
+    }
+}
+
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
+        return recording_status(this);
     }
     S_OK
 }
@@ -1343,7 +1359,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = list
+        .required_readback(host, size)
+        .ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
