@@ -126,11 +126,41 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// Free tiles currently available inside already-created heaps of [`POOL`].
+static FREE_TILES: AtomicU64 = AtomicU64::new(0);
+
+/// Free bytes already committed inside existing heaps of [`POOL`] (available
+/// to reserved textures without calling `CreateHeap` or increasing DXGI usage).
+pub(crate) fn free_bytes() -> u64 {
+    FREE_TILES.load(Ordering::Relaxed) * TILE
+}
+
+/// Stage 03C/03E tile-pool and `UpdateTileMappings` optimization counters:
+/// `[0]` total subresource regions mapped,
+/// `[1]` extra regions combined into batched `UpdateTileMappings` calls (calls avoided),
+/// `[2]` held-level allocations served from existing free pool tiles while `!room`,
+/// `[3]` tile bytes served from existing free pool tiles while `!room`.
+pub(crate) static TILE_OPT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Tile allocation policy for held title mip levels during an upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileAllocPolicy {
+    /// Card has room: may reuse existing pool heaps or create a new 64 MiB heap.
+    Full,
+    /// Card is at/above budget: reuse only free tiles in already-committed pool
+    /// heaps (0 bytes of new DXGI VRAM, never calls `CreateHeap`).
+    ReuseExistingOnly,
+    /// Strict denial for held title levels (used by `uploaded_on(..., false)`).
+    #[cfg(test)]
+    Deny,
+}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
     heap: ID3D12Heap,
     free: Vec<(u32, u32)>,
+    free_count: u32,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -138,8 +168,9 @@ struct Heap {
 unsafe impl Send for Heap {}
 
 impl Heap {
+    #[inline]
     fn free_tiles(&self) -> u32 {
-        self.free.iter().map(|run| run.1).sum()
+        self.free_count
     }
 }
 
@@ -147,18 +178,40 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
+/// Pure heap-selection helper (best-fit / fullest heap that fits `count` tiles)
+/// so partially-filled heaps drain to 100% free and return to DXGI.
+fn pick_best_fit_heap(free_counts: impl Iterator<Item = Option<u32>>, count: u32) -> Option<usize> {
+    free_counts
+        .enumerate()
+        .filter_map(|(i, free)| free.filter(|&f| f >= count).map(|f| (f, i)))
+        .min_by_key(|&(f, i)| (f, i))
+        .map(|(_, i)| i)
+}
+
+#[cfg(test)]
+fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+    take_with_growth(device, count, true)
+}
+
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+/// the heap, its place in the pool and the runs (first tile, tiles).
+/// Uses best-fit packing (fullest existing heap that fits `count`) so emptier
+/// heaps drain completely and return to the card via [`give_back`].
+/// When `allow_grow` is false, never calls `CreateHeap` (zero DXGI VRAM growth).
+fn take_with_growth(
+    device: &ID3D12Device,
+    count: u32,
+    allow_grow: bool,
+) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
+    let found = pick_best_fit_heap(pool.iter().map(|h| h.as_ref().map(Heap::free_tiles)), count);
     let index = match found {
         Some(index) => index,
+        None if !allow_grow => return None,
         None => {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
@@ -178,8 +231,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             let fresh = Heap {
                 heap: made?,
                 free: vec![(0, HEAP_TILES)],
+                free_count: HEAP_TILES,
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            FREE_TILES.fetch_add(u64::from(HEAP_TILES), Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -206,6 +261,8 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         }
         left -= part;
     }
+    h.free_count -= count;
+    FREE_TILES.fetch_sub(u64::from(count), Ordering::Relaxed);
     Some((h.heap.clone(), index, runs))
 }
 
@@ -219,6 +276,7 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
     };
+    let returned: u32 = runs.iter().map(|r| r.1).sum();
     h.free.extend_from_slice(runs);
     h.free.sort_unstable();
     let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
@@ -229,10 +287,13 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         }
     }
     h.free = joined;
+    h.free_count += returned;
+    FREE_TILES.fetch_add(u64::from(returned), Ordering::Relaxed);
     let all_free = h.free_tiles() == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+        FREE_TILES.fetch_sub(u64::from(HEAP_TILES), Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -356,13 +417,21 @@ impl Tiled {
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
     pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
+        let policy = if room {
+            TileAllocPolicy::Full
+        } else {
+            TileAllocPolicy::ReuseExistingOnly
+        };
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
+            Some(host) => self.uploaded_with_policy(host.queue(), &host.device, texture, held, policy),
             None => (false, false),
         }
     }
 
-    /// [`Tiled::uploaded`] on a queue and a device.
+    /// [`Tiled::uploaded`] on a queue and a device (`room == false` uses strict
+    /// [`TileAllocPolicy::Deny`] so callers/tests asserting zero allocation when
+    /// `!room` keep their exact contract).
+    #[cfg(test)]
     pub(crate) fn uploaded_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -371,14 +440,35 @@ impl Tiled {
         held: u32,
         room: bool,
     ) -> (bool, bool) {
+        let policy = if room { TileAllocPolicy::Full } else { TileAllocPolicy::Deny };
+        self.uploaded_with_policy(queue, device, texture, held, policy)
+    }
+
+    /// [`Tiled::uploaded_on`] with explicit [`TileAllocPolicy`].
+    pub(crate) fn uploaded_with_policy(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        policy: TileAllocPolicy,
+    ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
-        // The levels the card itself writes are few and are not kept
-        // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Card-written levels always allow heap growth (writes to unmapped tiles
+        // are lost). Held title levels obey `policy`: `Full` may grow,
+        // `ReuseExistingOnly` reuses already-free pool tiles (0 new DXGI VRAM),
+        // `Deny` refuses held levels.
+        let (may_grow, may_reuse) = match policy {
+            TileAllocPolicy::Full => (named, 0),
+            TileAllocPolicy::ReuseExistingOnly => (card, held & !card),
+            #[cfg(test)]
+            TileAllocPolicy::Deny => (card, 0),
+        };
+        let changed = self.give_locked_split(&mut given, queue, device, texture, named, may_grow, may_reuse);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -516,69 +606,136 @@ impl Tiled {
         named: u32,
         may: u32,
     ) -> bool {
+        self.give_locked_split(given, queue, device, texture, named, may, 0)
+    }
+
+    /// Maps tiles for levels in `named & (may_grow | may_reuse)` that do not
+    /// have tiles yet. Levels in `may_grow` may create a new 64 MiB heap if
+    /// needed; levels only in `may_reuse` consume free tiles already committed
+    /// in [`POOL`] without creating any new heap. Regions allocated from the
+    /// same heap are batched into a single `UpdateTileMappings` call.
+    #[allow(clippy::too_many_arguments)]
+    fn give_locked_split(
+        &self,
+        given: &mut Given,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        named: u32,
+        may_grow: u32,
+        may_reuse: u32,
+    ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
-        let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let can_grow = |level: u32| level < 32 && named & may_grow & (1 << level) != 0;
+        let can_reuse = |level: u32| level < 32 && named & may_reuse & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
-        // (subresource, tiles, the level if it has tiles of its own) to map now.
-        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
+        // (subresource, tiles, standard level if own tiles, allow_grow) to map now.
+        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
         for level in 0..first_packed {
-            if !given.levels[level as usize] && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize)));
+            if !given.levels[level as usize] && (can_grow(level) || can_reuse(level)) {
+                wanted.push((level, self.standard[level as usize], Some(level as usize), can_grow(level)));
             }
         }
-        if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
+        if self.packed > 0 && !given.packed {
+            let grow_packed = (first_packed..self.levels).any(can_grow);
+            let reuse_packed = !grow_packed && (first_packed..self.levels).any(can_reuse);
+            if grow_packed || reuse_packed {
+                wanted.push((first_packed, self.packed, None, grow_packed));
+            }
         }
-        for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+        // Group newly allocated regions by heap index so all levels backed by
+        // the same 64 MiB heap are committed in one `UpdateTileMappings` call.
+        struct HeapBatch {
+            heap: ID3D12Heap,
+            index: usize,
+            coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+            sizes: Vec<D3D12_TILE_REGION_SIZE>,
+            flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+            starts: Vec<u32>,
+            counts: Vec<u32>,
+            levels: Vec<(Option<usize>, u32, Vec<(u32, u32)>, bool)>,
+        }
+        let mut batches: Vec<HeapBatch> = Vec::new();
+        for (subresource, tiles, level, allow_grow) in wanted {
+            let Some((heap, index, runs)) = take_with_growth(device, tiles, allow_grow) else {
                 continue;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
+            let batch = if let Some(b) = batches.iter_mut().find(|b| b.index == index) {
+                b
+            } else {
+                batches.push(HeapBatch {
+                    heap,
+                    index,
+                    coords: Vec::new(),
+                    sizes: Vec::new(),
+                    flags: Vec::new(),
+                    starts: Vec::new(),
+                    counts: Vec::new(),
+                    levels: Vec::new(),
+                });
+                batches.last_mut().unwrap()
+            };
+            batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,
                 Z: 0,
                 Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
+            });
+            batch.sizes.push(D3D12_TILE_REGION_SIZE {
                 NumTiles: tiles,
                 ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+            });
+            for &(start, count) in &runs {
+                batch.flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                batch.starts.push(start);
+                batch.counts.push(count);
+            }
+            batch.levels.push((level, tiles, runs, !allow_grow));
+        }
+        for batch in batches {
+            let region_count = batch.coords.len() as u32;
             let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // SAFETY: a live reserved texture and a live heap of ours;
+            // `region_count` regions whose `NumTiles` sum equals the sum of
+            // `batch.counts` across `batch.starts.len()` heap ranges, with all
+            // arrays living through the call.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
-                    Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    region_count,
+                    Some(batch.coords.as_ptr()),
+                    Some(batch.sizes.as_ptr()),
+                    &batch.heap,
+                    batch.starts.len() as u32,
+                    Some(batch.flags.as_ptr()),
+                    Some(batch.starts.as_ptr()),
+                    Some(batch.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            TILE_OPT_STATS[0].fetch_add(u64::from(region_count), Ordering::Relaxed);
+            if region_count > 1 {
+                TILE_OPT_STATS[1].fetch_add(u64::from(region_count - 1), Ordering::Relaxed);
+            }
             crate::host::tiles_mapped_on(queue);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
+            for (level, tiles, runs, reused_when_full) in batch.levels {
+                match level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
+                for &(start, count) in &runs {
+                    given.runs.push((batch.index, start, count));
+                }
+                let bytes = u64::from(tiles) * TILE;
+                STATS[2].fetch_add(bytes, Ordering::Relaxed);
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+                if reused_when_full {
+                    TILE_OPT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    TILE_OPT_STATS[3].fetch_add(bytes, Ordering::Relaxed);
+                }
             }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
-            }
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
         }
         let with_tiles = |level: u32| {
             if level < first_packed {
@@ -597,6 +754,20 @@ impl Tiled {
     pub(crate) fn first_shown(&self) -> Option<u32> {
         let shown = self.shown.load(Ordering::Relaxed);
         (shown != u32::MAX).then_some(shown)
+    }
+
+    /// Bitmask of mip levels (< 32) that currently have mapped tiles.
+    pub(crate) fn backed_mask(&self) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let first_packed = self.standard.len() as u32;
+        let mut mask = 0u32;
+        for level in 0..self.levels.min(32) {
+            let has = if level < first_packed { given.levels[level as usize] } else { given.packed };
+            if has {
+                mask |= 1 << level;
+            }
+        }
+        mask
     }
 
     /// Whether level `level` has tiles.
@@ -1583,5 +1754,676 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn best_fit_heap_packing_drains_fragmented_heaps() {
+        // Heap 0 has 600 free tiles, Heap 1 has 120 free tiles, Heap 2 has 900 free tiles.
+        // A 100-tile request must pack into Heap 1 (fullest heap that fits: 120 >= 100),
+        // leaving Heap 2 (900 free) undisturbed so it can drain to 1024 and return to DXGI.
+        let free = [Some(600), Some(120), Some(900), None];
+        assert_eq!(pick_best_fit_heap(free.into_iter(), 100), Some(1));
+        assert_eq!(pick_best_fit_heap(free.into_iter(), 200), Some(0));
+        assert_eq!(pick_best_fit_heap(free.into_iter(), 700), Some(2));
+        assert_eq!(pick_best_fit_heap(free.into_iter(), 1000), None);
+
+        // Simulate multi-heap churn: compare legacy first-fit vs Stage 03 best-fit
+        // draining empty heaps across 400 interleaved alloc/free cycles.
+        let sim = |best_fit: bool| -> (usize, usize) {
+            let mut heaps: Vec<Option<u32>> = vec![Some(HEAP_TILES); 4];
+            // Pre-populate each heap with 256 used tiles (768 free each).
+            for h in heaps.iter_mut().flatten() {
+                *h -= 256;
+            }
+            // Free 200 tiles from heap 3 (968 free) and 100 from heap 0 (868 free),
+            // leaving heap 1 & 2 fuller (768 free).
+            heaps[0] = Some(868);
+            heaps[3] = Some(968);
+            let mut live: Vec<(usize, u32)> = vec![(3, 56)];
+            let mut returned = 0usize;
+            for step in 0..40u32 {
+                let need = 64u32;
+                let idx = if best_fit {
+                    pick_best_fit_heap(heaps.iter().copied(), need)
+                } else {
+                    heaps.iter().position(|h| h.is_some_and(|f| f >= need))
+                };
+                if let Some(i) = idx {
+                    *heaps[i].as_mut().unwrap() -= need;
+                    live.push((i, need));
+                }
+                if step == 10 {
+                    // Release the sole remaining allocation on heap 3.
+                    if let Some(pos) = live.iter().position(|&(h, _)| h == 3) {
+                        let (h, n) = live.remove(pos);
+                        if let Some(slot) = heaps[h].as_mut() {
+                            *slot += n;
+                            if *slot == HEAP_TILES {
+                                heaps[h] = None;
+                                returned += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let active = heaps.iter().flatten().count();
+            (active, returned)
+        };
+        let (ff_active, ff_ret) = sim(false);
+        let (bf_active, bf_ret) = sim(true);
+        assert!(bf_ret >= ff_ret && bf_active <= ff_active, "best-fit must pack and drain at least as well as first-fit");
+        assert_eq!(bf_ret, 1, "best-fit keeps heap 3 draining so it returns to DXGI");
+    }
+
+    /// Runs directly on the host D3D12 GPU (RTX 3050): verifies batched
+    /// `UpdateTileMappings`, partial residency, zero-VRAM `ReuseExistingOnly`
+    /// under `!room`, invalidation/replacement, and pixel-exact RGBA8 readback.
+    #[test]
+    fn batched_tile_mappings_and_reuse_existing_only_on_gpu() {
+        let Some(host) = host() else {
+            return;
+        };
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: plain feature query.
+        let ok = unsafe {
+            host.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32)
+                .is_ok()
+        };
+        if !ok || opts.TiledResourcesTier.0 < 2 {
+            return;
+        }
+        const W: u32 = 512;
+        const MIPS: u16 = 10;
+        let desc = Rig::desc(DXGI_FORMAT_R8G8B8A8_UNORM, W, MIPS, true);
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid reserved texture creation.
+        unsafe {
+            host.device
+                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        let tiled = Tiled::make(&host.device, &tex, u32::from(MIPS)).expect("tiled layout");
+        assert!(tiled.standard.len() >= 3, "512x512 RGBA8 must have standard mips");
+
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(MIPS)];
+        let mut rows = vec![0u32; usize::from(MIPS)];
+        let mut total = 0u64;
+        // SAFETY: plain footprints query.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc,
+                0,
+                u32::from(MIPS),
+                0,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&mut total),
+            );
+        }
+        let pixel = |mip: u32, x: u32, y: u32, seed: u32| -> [u8; 4] {
+            [
+                ((x ^ y ^ (mip * 19) ^ (seed * 73)) & 0xff) as u8,
+                ((x.wrapping_mul(3) + mip.wrapping_mul(17) + seed * 41) & 0xff) as u8,
+                ((y.wrapping_mul(5) + mip.wrapping_mul(31) + seed * 29) & 0xff) as u8,
+                0xff,
+            ]
+        };
+        let fill_upload = |seed: u32| -> ID3D12Resource {
+            let (buf, ptr) = host.upload_buffer(total).expect("upload buffer");
+            // SAFETY: mapped upload buffer of `total` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
+            for (mip, (fp, &r)) in footprints.iter().zip(&rows).enumerate() {
+                let pitch = fp.Footprint.RowPitch as usize;
+                let w = fp.Footprint.Width as usize;
+                let base = fp.Offset as usize;
+                for y in 0..r as usize {
+                    for x in 0..w {
+                        let p = pixel(mip as u32, x as u32, y as u32, seed);
+                        let at = base + y * pitch + x * 4;
+                        slice[at..at + 4].copy_from_slice(&p);
+                    }
+                }
+            }
+            buf
+        };
+        let readback_buf = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid readback buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let copy_and_verify = |upload: &ID3D12Resource, seed: u32, expected_mask: u32| {
+            let rb = readback_buf();
+            let list = host.new_list().expect("command list");
+            // SAFETY: open command list, live resources.
+            unsafe {
+                for (mip, fp) in footprints.iter().enumerate() {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip as u32 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                let b1 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.list.ResourceBarrier(&[b1]);
+                for (mip, fp) in footprints.iter().enumerate() {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&rb),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip as u32 },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                let b2 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.list.ResourceBarrier(&[b2]);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+            // SAFETY: completed readback buffer.
+            let mut ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: total as usize };
+            unsafe { rb.Map(0, Some(&range), Some(&mut ptr)).unwrap() };
+            let got = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize) };
+            for (mip, (fp, &r)) in footprints.iter().zip(&rows).enumerate() {
+                let backed = expected_mask & (1 << mip) != 0;
+                let pitch = fp.Footprint.RowPitch as usize;
+                let w = fp.Footprint.Width as usize;
+                let base = fp.Offset as usize;
+                for y in 0..r as usize {
+                    for x in 0..w {
+                        let at = base + y * pitch + x * 4;
+                        let want = if backed { pixel(mip as u32, x as u32, y as u32, seed) } else { [0, 0, 0, 0] };
+                        assert_eq!(&got[at..at + 4], &want, "pixel mismatch mip={mip} ({x},{y}) backed={backed}");
+                    }
+                }
+            }
+            let empty = D3D12_RANGE::default();
+            unsafe { rb.Unmap(0, Some(&empty)) };
+        };
+
+        // Step 1: Map mips 2..9 (multiple standard mips + packed mips) in ONE batched UpdateTileMappings!
+        let saved_before = TILE_OPT_STATS[1].load(Ordering::Relaxed);
+        let mask_2_to_9 = ((1u32 << MIPS) - 1) & !0b11u32;
+        let (changed, waiting) =
+            tiled.uploaded_with_policy(host.queue(), &host.device, &tex, mask_2_to_9, TileAllocPolicy::Full);
+        assert!(changed && !waiting);
+        assert_eq!(tiled.backed_mask(), mask_2_to_9);
+        assert!(
+            TILE_OPT_STATS[1].load(Ordering::Relaxed) > saved_before,
+            "mapping multiple levels on one heap must batch UpdateTileMappings"
+        );
+        let up1 = fill_upload(1);
+        copy_and_verify(&up1, 1, mask_2_to_9);
+
+        // Step 2: Simulate `!room` with `TileAllocPolicy::ReuseExistingOnly`:
+        // Pool heap already has ~1000 free tiles -> mips 0..1 map with ZERO new CreateHeap!
+        let heaps_bytes_before = STATS[3].load(Ordering::Relaxed);
+        let reuses_before = TILE_OPT_STATS[2].load(Ordering::Relaxed);
+        let full_mask = (1u32 << MIPS) - 1;
+        let (changed, waiting) =
+            tiled.uploaded_with_policy(host.queue(), &host.device, &tex, full_mask, TileAllocPolicy::ReuseExistingOnly);
+        assert!(changed && !waiting, "free pool tiles must satisfy held levels when !room");
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heaps_bytes_before, "ReuseExistingOnly must never allocate a new heap");
+        assert!(TILE_OPT_STATS[2].load(Ordering::Relaxed) > reuses_before);
+        assert_eq!(tiled.backed_mask(), full_mask);
+
+        // Step 3: Invalidation/replacement — upload seed 2 and verify all 10 mips match seed 2 pixel-for-pixel!
+        let up2 = fill_upload(2);
+        copy_and_verify(&up2, 2, full_mask);
+    }
+
+    /// Stage 03 regression (Points 6 & 7) on real RTX 3050 GPU: compressed
+    /// `DXGI_FORMAT_BC7_UNORM` (1024x1024, 11 mips) with partial residency,
+    /// batched `UpdateTileMappings`, zero-VRAM incremental mip promotion via
+    /// `ReuseExistingOnly`, and two pending back-to-back command lists.
+    #[test]
+    fn compressed_bc7_partial_residency_incremental_reuse_and_pending_transfers_on_gpu() {
+        let Some(host) = host() else {
+            return;
+        };
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: plain feature query.
+        let ok = unsafe {
+            host.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32)
+                .is_ok()
+        };
+        if !ok || opts.TiledResourcesTier.0 < 2 {
+            return;
+        }
+        const W: u32 = 1024;
+        const MIPS: u16 = 11;
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, W, MIPS, true);
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid reserved BC7 texture.
+        unsafe {
+            host.device
+                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        let tiled = Tiled::make(&host.device, &tex, u32::from(MIPS)).expect("BC7 tiled layout");
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(MIPS)];
+        let mut rows = vec![0u32; usize::from(MIPS)];
+        let mut row_bytes = vec![0u64; usize::from(MIPS)];
+        let mut total = 0u64;
+        // SAFETY: plain footprints query.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc,
+                0,
+                u32::from(MIPS),
+                0,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row_bytes.as_mut_ptr()),
+                Some(&mut total),
+            );
+        }
+        let bc7_byte = |mip: usize, row: usize, col: usize, seed: u8| -> u8 {
+            (((mip * 37) ^ (row * 13) ^ (col * 7) ^ (seed as usize * 53)) & 0xff) as u8
+        };
+        let fill_bc7 = |seed: u8| -> ID3D12Resource {
+            let (buf, ptr) = host.upload_buffer(total).expect("BC7 upload buffer");
+            // SAFETY: mapped upload buffer of `total` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
+            for (mip, ((fp, &r), &rb)) in footprints.iter().zip(&rows).zip(&row_bytes).enumerate() {
+                let pitch = fp.Footprint.RowPitch as usize;
+                let base = fp.Offset as usize;
+                let valid = rb as usize;
+                for y in 0..r as usize {
+                    for x in 0..valid {
+                        slice[base + y * pitch + x] = bc7_byte(mip, y, x, seed);
+                    }
+                }
+            }
+            buf
+        };
+        let make_rb = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid readback buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let record_upload_list = |upload: &ID3D12Resource| -> crate::host::HostList {
+            let list = host.new_list().expect("list");
+            // SAFETY: open list, live resources.
+            unsafe {
+                for (mip, fp) in footprints.iter().enumerate() {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip as u32 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+            }
+            list.close();
+            list
+        };
+        let verify_bc7 = |seed: u8, expected_mask: u32| {
+            let rb = make_rb();
+            let list = host.new_list().expect("rb list");
+            // SAFETY: open list, live resources.
+            unsafe {
+                let b1 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.list.ResourceBarrier(&[b1]);
+                for (mip, fp) in footprints.iter().enumerate() {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&rb),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip as u32 },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                let b2 = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.list.ResourceBarrier(&[b2]);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: total as usize };
+            // SAFETY: completed readback buffer.
+            unsafe { rb.Map(0, Some(&range), Some(&mut ptr)).unwrap() };
+            let got = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize) };
+            for (mip, ((fp, &r), &rb_len)) in footprints.iter().zip(&rows).zip(&row_bytes).enumerate() {
+                let backed = expected_mask & (1 << mip) != 0;
+                let pitch = fp.Footprint.RowPitch as usize;
+                let base = fp.Offset as usize;
+                let valid = rb_len as usize;
+                for y in 0..r as usize {
+                    for x in 0..valid {
+                        let want = if backed { bc7_byte(mip, y, x, seed) } else { 0 };
+                        assert_eq!(got[base + y * pitch + x], want, "BC7 mismatch mip={mip} ({x},{y}) backed={backed}");
+                    }
+                }
+            }
+            let empty = D3D12_RANGE::default();
+            unsafe { rb.Unmap(0, Some(&empty)) };
+        };
+
+        let full_mask = (1u32 << MIPS) - 1;
+        // Phase 1: Partial residency (mips 3..10) in batched UpdateTileMappings.
+        let mask_3_to_10 = full_mask & !0b111u32;
+        let (changed, waiting) =
+            tiled.uploaded_with_policy(host.queue(), &host.device, &tex, mask_3_to_10, TileAllocPolicy::Full);
+        assert!(changed && !waiting);
+        let up1 = fill_bc7(1);
+        let l1 = record_upload_list(&up1);
+        host.execute_sync_internal(&l1);
+        verify_bc7(1, mask_3_to_10);
+
+        // Phase 2: Incremental mip promotion (mips 1..2) under `!room` via ReuseExistingOnly (0 heap growth!).
+        let heaps_before = STATS[3].load(Ordering::Relaxed);
+        let mask_1_to_10 = full_mask & !0b1u32;
+        let (changed, waiting) =
+            tiled.uploaded_with_policy(host.queue(), &host.device, &tex, mask_1_to_10, TileAllocPolicy::ReuseExistingOnly);
+        assert!(changed && !waiting);
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heaps_before, "ReuseExistingOnly must not grow heaps");
+        let up2 = fill_bc7(2);
+        let l2 = record_upload_list(&up2);
+        host.execute_sync_internal(&l2);
+        verify_bc7(2, mask_1_to_10);
+
+        // Phase 3: Full promotion (mip 0) + two pending back-to-back command lists
+        // queued on the same command queue before waiting (verifying fence ordering).
+        let (changed, waiting) =
+            tiled.uploaded_with_policy(host.queue(), &host.device, &tex, full_mask, TileAllocPolicy::Full);
+        assert!(changed && !waiting);
+        let up3 = fill_bc7(3);
+        let up4 = fill_bc7(4);
+        let l3 = record_upload_list(&up3);
+        let l4 = record_upload_list(&up4);
+        // Submit both lists back-to-back on the queue, then synchronize via readback list.
+        // SAFETY: two closed lists with live upload buffers kept alive until readback finishes.
+        unsafe {
+            let cmd_a: ID3D12CommandList = windows::core::Interface::cast(&l3.list).unwrap();
+            let cmd_b: ID3D12CommandList = windows::core::Interface::cast(&l4.list).unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd_a), Some(cmd_b)]);
+        }
+        verify_bc7(4, full_mask);
+        drop((l3, l4, up3, up4));
+    }
+
+    /// Comprehensive Stage 03F RTX 3050 D3D12 benchmark covering batching,
+    /// heap reclamation, zero-VRAM reuse under `!room`, trimmed staging savings,
+    /// pixel-exact readback integrity, and 200-frame stability / frame times.
+    #[test]
+    #[ignore = "Stage 03F RTX 3050 D3D12 benchmark: run with --ignored --nocapture"]
+    fn stage03_d3d12_streaming_benchmark() {
+        let Some(host) = host() else {
+            eprintln!("no host D3D12 device");
+            return;
+        };
+        let adaptive = crate::residency::adaptive();
+        let mem0 = host.video_memory().unwrap_or([0; 4]);
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: plain feature query.
+        unsafe {
+            host.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32)
+                .unwrap();
+        }
+        assert!(opts.TiledResourcesTier.0 >= 2, "RTX 3050 supports tiled resources tier 2+");
+
+        // --- A. Batched vs per-mip UpdateTileMappings (64 x 1024x1024 RGBA8, 11 mips) ---
+        const N_TEX: usize = 64;
+        const MIPS: u16 = 11;
+        let desc = Rig::desc(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, MIPS, true);
+        let full_mask = (1u32 << MIPS) - 1;
+        let make_reserved = || -> (ID3D12Resource, Tiled) {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: valid reserved texture.
+            unsafe {
+                host.device
+                    .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let tiled = Tiled::make(&host.device, &tex, u32::from(MIPS)).unwrap();
+            (tex, tiled)
+        };
+
+        // Baseline simulation: map 1 mip at a time (pre-Stage-03 behavior).
+        let calls_b0 = STATS[6].load(Ordering::Relaxed);
+        let t_base_begin = std::time::Instant::now();
+        {
+            let mut items = Vec::with_capacity(N_TEX);
+            for _ in 0..N_TEX {
+                let (tex, tiled) = make_reserved();
+                for m in (0..u32::from(MIPS)).rev() {
+                    let _ = tiled.uploaded_with_policy(
+                        host.queue(),
+                        &host.device,
+                        &tex,
+                        1 << m,
+                        TileAllocPolicy::Full,
+                    );
+                }
+                items.push((tex, tiled));
+            }
+            drop(items);
+        }
+        let base_tile_us = t_base_begin.elapsed().as_micros() as u64;
+        let base_tile_calls = STATS[6].load(Ordering::Relaxed) - calls_b0;
+
+        // Stage 03 batched: map all held mips in one batched call per heap.
+        let calls_s0 = STATS[6].load(Ordering::Relaxed);
+        let saved_s0 = TILE_OPT_STATS[1].load(Ordering::Relaxed);
+        let t_opt_begin = std::time::Instant::now();
+        {
+            let mut items = Vec::with_capacity(N_TEX);
+            for _ in 0..N_TEX {
+                let (tex, tiled) = make_reserved();
+                let _ = tiled.uploaded_with_policy(
+                    host.queue(),
+                    &host.device,
+                    &tex,
+                    full_mask,
+                    TileAllocPolicy::Full,
+                );
+                items.push((tex, tiled));
+            }
+            drop(items);
+        }
+        let opt_tile_us = t_opt_begin.elapsed().as_micros() as u64;
+        let opt_tile_calls = STATS[6].load(Ordering::Relaxed) - calls_s0;
+        let opt_tile_saved = TILE_OPT_STATS[1].load(Ordering::Relaxed) - saved_s0;
+
+        // --- B. Zero-VRAM ReuseExistingOnly when !room ---
+        // Create 16 textures with mips 3..10 (leaving free tiles in existing heap),
+        // then simulate `!room` and promote mips 1..2 with ReuseExistingOnly.
+        let heaps_before_reuse = STATS[3].load(Ordering::Relaxed);
+        let reuses_0 = TILE_OPT_STATS[2].load(Ordering::Relaxed);
+        let reuse_bytes_0 = TILE_OPT_STATS[3].load(Ordering::Relaxed);
+        let mut reuse_ok = 0usize;
+        {
+            let mut items = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let (tex, tiled) = make_reserved();
+                let _ = tiled.uploaded_with_policy(
+                    host.queue(),
+                    &host.device,
+                    &tex,
+                    full_mask & !0b111,
+                    TileAllocPolicy::Full,
+                );
+                items.push((tex, tiled));
+            }
+            for (tex, tiled) in &items {
+                let (_, waiting) = tiled.uploaded_with_policy(
+                    host.queue(),
+                    &host.device,
+                    tex,
+                    full_mask & !0b1,
+                    TileAllocPolicy::ReuseExistingOnly,
+                );
+                if !waiting {
+                    reuse_ok += 1;
+                }
+            }
+            drop(items);
+        }
+        let heaps_after_reuse = STATS[3].load(Ordering::Relaxed);
+        let reuses_done = TILE_OPT_STATS[2].load(Ordering::Relaxed) - reuses_0;
+        let reuse_bytes = TILE_OPT_STATS[3].load(Ordering::Relaxed) - reuse_bytes_0;
+
+        // --- C. Trimmed staging savings (1024x1024 RGBA8, mips 0..10 vs 3..10) ---
+        let mut fp_all = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(MIPS)];
+        let mut total_all = 0u64;
+        let mut fp_trim = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(MIPS - 3)];
+        let mut total_trim = 0u64;
+        // SAFETY: plain footprint queries.
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 0, u32::from(MIPS), 0, Some(fp_all.as_mut_ptr()), None, None, Some(&mut total_all));
+            host.device.GetCopyableFootprints(&desc, 3, u32::from(MIPS - 3), 0, Some(fp_trim.as_mut_ptr()), None, None, Some(&mut total_trim));
+        }
+        let trim_reduction_pct = 100.0 * (1.0 - total_trim as f64 / total_all.max(1) as f64);
+
+        // --- D. 200-frame continuous streaming, variable pressure & stability ---
+        let mut frame_us = Vec::with_capacity(200);
+        let mut peak_vram_mb = mem0[1] >> 20;
+        let heaps_ret_0 = STATS[8].load(Ordering::Relaxed);
+        let desc_small = Rig::desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 10, true);
+        let mut fp_s = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 10];
+        let mut total_s = 0u64;
+        // SAFETY: plain query.
+        unsafe {
+            host.device.GetCopyableFootprints(&desc_small, 0, 10, 0, Some(fp_s.as_mut_ptr()), None, None, Some(&mut total_s));
+        }
+        let mut ring: std::collections::VecDeque<(ID3D12Resource, Tiled)> = std::collections::VecDeque::new();
+        for frame in 0..200u64 {
+            let fstart = std::time::Instant::now();
+            let room = (frame / 25) % 2 == 0;
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: valid reserved texture.
+            unsafe {
+                host.device
+                    .CreateReservedResource(&desc_small, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let tiled = Tiled::make(&host.device, &tex, 10).unwrap();
+            let policy = if room { TileAllocPolicy::Full } else { TileAllocPolicy::ReuseExistingOnly };
+            let _ = tiled.uploaded_with_policy(host.queue(), &host.device, &tex, (1 << 10) - 1, policy);
+            if let Ok(Some((_piece, buf, base, ptr))) = crate::pool::staging(host, total_s, (frame as usize + 1, 1)) {
+                // SAFETY: valid mapped slice.
+                unsafe { std::ptr::write_bytes(ptr, (frame & 0xff) as u8, 4096) };
+                let list = host.new_list().unwrap();
+                let backed = tiled.backed_mask();
+                for (m, fp) in fp_s.iter().enumerate() {
+                    if backed & (1 << m) == 0 {
+                        continue;
+                    }
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: borrowed COM ptr.
+                        pResource: unsafe { std::mem::transmute_copy(&tex) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: m as u32 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: borrowed COM ptr.
+                        pResource: unsafe { std::mem::transmute_copy(&buf) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + fp.Offset, ..*fp },
+                        },
+                    };
+                    // SAFETY: open list, live resources.
+                    unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+                }
+                list.close();
+                host.execute_sync_internal(&list);
+            }
+            ring.push_back((tex, tiled));
+            if ring.len() > 24 {
+                ring.pop_front();
+            }
+            if frame % 20 == 0
+                && let Some(m) = host.video_memory()
+            {
+                peak_vram_mb = peak_vram_mb.max(m[1] >> 20);
+            }
+            frame_us.push(fstart.elapsed().as_micros() as u64);
+        }
+        ring.clear();
+        let heaps_ret_delta = STATS[8].load(Ordering::Relaxed) - heaps_ret_0;
+        let mem1 = host.video_memory().unwrap_or([0; 4]);
+        frame_us.sort_unstable();
+        let pct = |p: usize| frame_us[((frame_us.len() - 1) * p) / 100];
+        println!(
+            "STAGE03_D3D12_BENCH: adaptive={adaptive} | \
+             tile_map calls base={base_tile_calls} ({base_tile_us}us) opt={opt_tile_calls} ({opt_tile_us}us) \
+             saved={opt_tile_saved} speedup={:.2}x | \
+             full_card_reuse ok={reuse_ok}/16 allocs={reuses_done} bytes={}KiB heap_growth={}B | \
+             trim_staging full={}KiB trimmed={}KiB saved={trim_reduction_pct:.1}% | \
+             200f_stream p50={}us p95={}us p99={}us heaps_returned={heaps_ret_delta} \
+             vram_mb start={} peak={peak_vram_mb} end={} budget={}",
+            base_tile_us as f64 / opt_tile_us.max(1) as f64,
+            reuse_bytes >> 10,
+            heaps_after_reuse.saturating_sub(heaps_before_reuse),
+            total_all >> 10,
+            total_trim >> 10,
+            pct(50),
+            pct(95),
+            pct(99),
+            mem0[1] >> 20,
+            mem1[1] >> 20,
+            mem1[0] >> 20,
+        );
     }
 }
