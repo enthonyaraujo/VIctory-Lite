@@ -10250,6 +10250,80 @@ impl Meter {
                         crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
                     );
                 }
+                let qstats = crate::descriptor::host::STREAM_QUEUE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let pstats = crate::draw::STREAM_PASS_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let [
+                    (adm_n, adm_avg, adm_p50, adm_p95, adm_p99, adm_max),
+                    (up_n, up_avg, up_p50, up_p95, up_p99, up_max),
+                    (rdy_n, rdy_avg, rdy_p50, rdy_p95, rdy_p99, rdy_max),
+                ] = crate::descriptor::host::take_streaming_latencies();
+                let xfer = crate::texture::TRANSFER_OPT_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+                let topt = crate::tiles::TILE_OPT_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+                let tile_heaps_ret = crate::tiles::STATS[8].load(Ordering::Relaxed);
+                let tile_free_mb = crate::tiles::free_bytes() >> 20;
+                if qstats[0] + pstats.iter().sum::<u64>() + adm_n + up_n + rdy_n + topt[0] + xfer[0] + xfer[2] + xfer[4] > 0 {
+                    let age_avg = qstats[5].checked_div(qstats[6]).unwrap_or(0);
+                    tracing::info!(
+                        "streaming telemetry (5s): queue unique {} coalesced {} cancelled {} (overwrite {} removed {} stale_pass {}) \
+                         retries {} pending_age avg {} ms max {} ms; \
+                         queue_admit ({} served): avg {} ms p50 {} p95 {} p99 {} max {} ms; \
+                         upload_done ({} gpu): avg {} ms p50 {} p95 {} p99 {} max {} ms; \
+                         ready ({} pub): avg {} ms p50 {} p95 {} p99 {} max {} ms; \
+                         pass opt: dedup_uploads {} fast_held_unmade {} mapped_cache_hits {} fp_cache_hits {} mapped_locks_saved {}; \
+                         deferrals: away {} no_more {} room_held {} time_cap {} byte_cap {}; \
+                         transfers saved (total): trimmed_stagings {} ({} KiB) unmapped_copies_skipped {} ({} KiB) zero_fills_skipped {} ({} KiB); \
+                         tiles (total): regions {} batched_calls_saved {} full_card_pool_reuses {} ({} KiB) pool_free {} MiB heaps_returned {}",
+                        qstats[0],
+                        qstats[1],
+                        qstats[2] + qstats[3] + pstats[0],
+                        qstats[2],
+                        qstats[3],
+                        pstats[0],
+                        qstats[4],
+                        age_avg,
+                        qstats[7],
+                        adm_n,
+                        adm_avg,
+                        adm_p50,
+                        adm_p95,
+                        adm_p99,
+                        adm_max,
+                        up_n,
+                        up_avg,
+                        up_p50,
+                        up_p95,
+                        up_p99,
+                        up_max,
+                        rdy_n,
+                        rdy_avg,
+                        rdy_p50,
+                        rdy_p95,
+                        rdy_p99,
+                        rdy_max,
+                        pstats[3],
+                        pstats[1],
+                        pstats[2],
+                        pstats[5],
+                        pstats[4],
+                        slots[2],
+                        slots[3],
+                        slots[5],
+                        passes[6],
+                        passes[7],
+                        xfer[0],
+                        xfer[1] >> 10,
+                        xfer[2],
+                        xfer[3] >> 10,
+                        xfer[4],
+                        xfer[5] >> 10,
+                        topt[0],
+                        topt[1],
+                        topt[2],
+                        topt[3] >> 10,
+                        tile_free_mb,
+                        tile_heaps_ret,
+                    );
+                }
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));

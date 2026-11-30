@@ -164,6 +164,9 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Number of entries currently in `away` (updated under `away`'s lock) so
+    /// [`HostHeap::texture_slot_here`] skips locking on the common empty path.
+    away_count: std::sync::atomic::AtomicUsize,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -212,6 +215,9 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// Whether `textures.held` is non-empty, read without locking `textures`
+    /// so [`HostHeap::texture_slots_room`] returns in O(1) when nothing is held.
+    has_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -326,6 +332,12 @@ struct Flip {
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
+    /// Wall-clock ms (`crate::host::now_ms()`) when the upload/flip was requested,
+    /// for GPU upload-completion latency telemetry.
+    asked_ms: u64,
+    /// Wall-clock ms when the triggering queue write entered `TextureQueue`
+    /// (`0` if not from the streaming queue), for effective-availability telemetry.
+    enqueued_ms: u64,
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -1083,6 +1095,9 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// Wall-clock timestamp (`crate::host::now_ms()`) when this write entered
+    /// the queue, for pending-age and admission-latency telemetry.
+    enqueued_ms: u64,
 }
 
 /// Which title slots the queue of textures picked by index holds, readable
@@ -1195,17 +1210,128 @@ fn host_texture_left_out() {
     });
 }
 
+/// Snapshot of what the queue knew of a due slot when it was taken from
+/// [`TextureQueue::due_and_census`], valid while the slot's [`QueueMarks`]
+/// still hold the same write number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KnownSlot {
+    pub(crate) checked: Option<Checked>,
+    pub(crate) mapped: u64,
+    pub(crate) enqueued_ms: u64,
+}
+
+/// Low-overhead queue telemetry (Stage 03E), reset every 5-second log window:
+/// `[0]` unique new requests queued (`written` / `changed`),
+/// `[1]` coalesced/seen requests skipped while already queued,
+/// `[2]` pending requests superseded/cancelled by a newer write to the same slot,
+/// `[3]` pending requests cancelled/removed before pass served them (table read or clear),
+/// `[4]` repeated retry transitions (`later` / `hold` / `defer_staging`),
+/// `[5]` sum of pending ages (ms) observed on due non-recheck slots,
+/// `[6]` count of due non-recheck slots contributing to pending-age sum,
+/// `[7]` max pending age (ms) observed on due non-recheck slots.
+pub(crate) static STREAM_QUEUE_STATS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Bounded lock-free sample ring (256 slots) for Stage 03E texture admission
+/// latency (ms from enqueue to first serve/ready).
+const LATENCY_SAMPLES: usize = 256;
+
+struct LatencyRing {
+    samples: [std::sync::atomic::AtomicU64; LATENCY_SAMPLES],
+    cursor: std::sync::atomic::AtomicU64,
+    total_ms: std::sync::atomic::AtomicU64,
+    max_ms: std::sync::atomic::AtomicU64,
+}
+
+impl LatencyRing {
+    const fn new() -> Self {
+        Self {
+            samples: [const { std::sync::atomic::AtomicU64::new(0) }; LATENCY_SAMPLES],
+            cursor: std::sync::atomic::AtomicU64::new(0),
+            total_ms: std::sync::atomic::AtomicU64::new(0),
+            max_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let idx = self.cursor.fetch_add(1, Relaxed) as usize % LATENCY_SAMPLES;
+        self.samples[idx].store(ms, Relaxed);
+        self.total_ms.fetch_add(ms, Relaxed);
+        self.max_ms.fetch_max(ms, Relaxed);
+    }
+
+    /// Snapshots and resets the window: `(count, avg_ms, p50_ms, p95_ms, p99_ms, max_ms)`.
+    fn take(&self) -> (u64, u64, u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let count = self.cursor.swap(0, Relaxed);
+        let total = self.total_ms.swap(0, Relaxed);
+        let max_ms = self.max_ms.swap(0, Relaxed);
+        if count == 0 {
+            return (0, 0, 0, 0, 0, 0);
+        }
+        let n = (count as usize).min(LATENCY_SAMPLES);
+        let mut buf = [0u64; LATENCY_SAMPLES];
+        for (dst, src) in buf[..n].iter_mut().zip(&self.samples[..n]) {
+            *dst = src.load(Relaxed);
+        }
+        buf[..n].sort_unstable();
+        let pct = |p: usize| buf[((n - 1) * p) / 100];
+        (count, total / count, pct(50), pct(95), pct(99), max_ms)
+    }
+}
+
+static ADMISSION_LATENCY: LatencyRing = LatencyRing::new();
+static UPLOAD_COMPLETE_LATENCY: LatencyRing = LatencyRing::new();
+static READY_LATENCY: LatencyRing = LatencyRing::new();
+
+thread_local! {
+    /// Wall-clock enqueue timestamp of the slot currently processed by
+    /// `draw::State::heap_textures`, propagated into deferred [`Flip`] records
+    /// so effective post-fence availability latency is measured without changing
+    /// helper signatures.
+    static CURRENT_ENQUEUED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn set_current_enqueued_ms(ms: u64) {
+    CURRENT_ENQUEUED_MS.set(ms);
+}
+
+/// Takes and resets the three 5-second streaming latency windows:
+/// `[0]` queue admission (enqueue → CPU pass record),
+/// `[1]` GPU upload completion (upload request → GPU fence completion),
+/// `[2]` effective resource availability (enqueue → shader-visible descriptor
+/// publication after GPU fence).
+/// Each tuple is `(count, avg_ms, p50_ms, p95_ms, p99_ms, max_ms)`.
+pub(crate) fn take_streaming_latencies() -> [(u64, u64, u64, u64, u64, u64); 3] {
+    [
+        ADMISSION_LATENCY.take(),
+        UPLOAD_COMPLETE_LATENCY.take(),
+        READY_LATENCY.take(),
+    ]
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Secondary index ordered by `(due_frame, slot_index)` so
+    /// [`TextureQueue::due_and_census`] visits only slots with `due <= frame`
+    /// instead of scanning all queued entries under the mutex.
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// Incremental census counters matching [`TextureQueue::census`] buckets:
+    /// `[waiting_memory, partly, recheck]`.
+    census_counts: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Shared flag reflecting `!self.held.is_empty()` for lock-free
+    /// `texture_slots_room` checks.
+    has_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// What `slots` holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
@@ -1213,23 +1339,109 @@ pub(crate) struct TextureQueue {
 
 impl TextureQueue {
     /// An empty queue whose marks are `marks`.
+    #[cfg(test)]
     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
         TextureQueue { marks, ..Default::default() }
+    }
+
+    /// An empty queue sharing `marks` and `has_held` with its [`HostHeap`].
+    fn with_marks_and_held(
+        marks: std::sync::Arc<QueueMarks>,
+        has_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        TextureQueue { marks, has_held, ..Default::default() }
+    }
+
+    /// Classifies `w` into the three non-fresh census buckets:
+    /// `Some(0)` waiting for memory, `Some(1)` partly uploaded, `Some(2)` recheck.
+    #[inline]
+    fn census_bucket(w: &Waiting) -> Option<usize> {
+        if w.mapped > 0 {
+            Some(1)
+        } else if w.checked.2 != 0 {
+            Some(2)
+        } else if w.looks > 0 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn add_census(&mut self, w: &Waiting) {
+        if let Some(bucket) = Self::census_bucket(w) {
+            self.census_counts[bucket] += 1;
+        }
+    }
+
+    #[inline]
+    fn sub_census(&mut self, w: &Waiting) {
+        if let Some(bucket) = Self::census_bucket(w) {
+            self.census_counts[bucket] = self.census_counts[bucket].saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn sync_has_held(&self) {
+        self.has_held.store(!self.held.is_empty(), std::sync::atomic::Ordering::Release);
     }
 
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
-        self.slots.insert(index, waiting);
+        if let Some(old) = self.slots.insert(index, waiting) {
+            self.by_due.remove(&(old.due, index));
+            self.sub_census(&old);
+            if old.checked.2 == 0 {
+                STREAM_QUEUE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.by_due.insert((waiting.due, index));
+        self.add_census(&waiting);
+        if self.held.remove(&index).is_some() {
+            self.sync_has_held();
+        }
     }
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
-        if was {
+        if let Some(old) = self.slots.remove(&index) {
+            self.by_due.remove(&(old.due, index));
+            self.sub_census(&old);
             self.marks.set(index, 0);
+            if self.held.remove(&index).is_some() {
+                self.sync_has_held();
+            }
+            true
+        } else {
+            false
         }
-        was
+    }
+
+    /// Mutates slot `index` in place if its write number still matches `write`,
+    /// keeping `by_due` and `census_counts` synchronized in O(log N).
+    fn update_same(&mut self, index: u32, write: u64, f: impl FnOnce(&mut Waiting)) -> bool {
+        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
+            return false;
+        };
+        let old_due = w.due;
+        let old_bucket = Self::census_bucket(w);
+        f(w);
+        let new_due = w.due;
+        let new_bucket = Self::census_bucket(w);
+        if new_due != old_due {
+            self.by_due.remove(&(old_due, index));
+            self.by_due.insert((new_due, index));
+        }
+        if new_bucket != old_bucket {
+            if let Some(b) = old_bucket {
+                self.census_counts[b] = self.census_counts[b].saturating_sub(1);
+            }
+            if let Some(b) = new_bucket {
+                self.census_counts[b] += 1;
+            }
+        }
+        true
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1238,15 +1450,29 @@ impl TextureQueue {
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
         if seen && self.slots.contains_key(&index) {
+            STREAM_QUEUE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        STREAM_QUEUE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { staging_retry: None, due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let enqueued_ms = crate::host::now_ms();
+        self.put(index, Waiting {
+            staging_retry: None,
+            due,
+            written: frame,
+            write,
+            looks: 0,
+            mapped: 0,
+            checked: (0, 0, 0, 0, 0),
+            enqueued_ms,
+        });
     }
 
     fn remove(&mut self, index: u32) {
-        self.take_out(index);
+        if self.take_out(index) {
+            STREAM_QUEUE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1266,39 +1492,56 @@ impl TextureQueue {
     }
 
     /// [`TextureQueue::due`]'s slots, not in order yet, and
-    /// [`TextureQueue::census`], in one look at every slot: what the queue's
-    /// lock is held for. The order is made after it is let go
-    /// ([`Due::order`]). Ordered under the lock, the queue of some 40,000
-    /// slots in the first gameplay area kept it 1-5 ms a pass, and the
-    /// title's recording threads, whose every descriptor copy notes its slot
-    /// here, waited that long behind it (run timeline, 2026-11-26).
+    /// [`TextureQueue::census`], touching only entries with `due <= frame`
+    /// via `by_due` while reading non-due counts in O(1) from `census_counts`.
+    /// Ordering runs after the mutex is dropped ([`Due::ordered_full`]).
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
+        use std::sync::atomic::Ordering::Relaxed;
         let mut due = Due::default();
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
+        let mut c = [
+            self.slots.len() as u64,
+            0,
+            self.census_counts[0],
+            self.census_counts[1],
+            0,
+            self.census_counts[2],
+        ];
+        let now_ms = crate::host::now_ms();
+        let (mut age_sum, mut age_count, mut age_max) = (0u64, 0u64, 0u64);
+        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+            let Some(w) = self.slots.get(&index) else {
+                continue;
+            };
             let again = w.checked.2 != 0;
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if again {
-                c[5] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                if !again {
-                    c[4] = c[4].max(frame.saturating_sub(w.written));
-                }
-                if let Some(tried) = w.staging_retry {
-                    due.staging.push((tried, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
-                } else if w.looks > 0 || w.mapped > 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
-                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
-                } else {
-                    due.fresh.push((w.written, index, w.write));
+            c[1] += 1;
+            if !again {
+                c[4] = c[4].max(frame.saturating_sub(w.written));
+                if w.enqueued_ms > 0 {
+                    let age = now_ms.saturating_sub(w.enqueued_ms);
+                    age_sum += age;
+                    age_count += 1;
+                    age_max = age_max.max(age);
                 }
             }
+            let known = KnownSlot {
+                checked: Some(w.checked).filter(|ch| ch.2 != 0),
+                mapped: w.mapped,
+                enqueued_ms: w.enqueued_ms,
+            };
+            if let Some(tried) = w.staging_retry {
+                due.staging.push((tried, index, w.write, known));
+            } else if w.looks > 0 || w.mapped > 0 {
+                // (Only these can wait for a look again: `recheck`
+                // leaves a look, `partly` some bytes mapped.)
+                due.again.push((w.written, index, w.write, known));
+            } else {
+                due.fresh.push((w.written, index, w.write, known));
+            }
+        }
+        if age_count > 0 {
+            STREAM_QUEUE_STATS[5].fetch_add(age_sum, Relaxed);
+            STREAM_QUEUE_STATS[6].fetch_add(age_count, Relaxed);
+            STREAM_QUEUE_STATS[7].fetch_max(age_max, Relaxed);
         }
         (due, c)
     }
@@ -1327,42 +1570,52 @@ pub(crate) enum Told {
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
-/// (frame written, slot, write number) of those looked at before, with what
-/// [`TextureQueue::checked`] says of them, and of the others.
+/// (frame written, slot, write number, snapshot) of those looked at before
+/// and of the others.
 #[derive(Default)]
 struct Due {
-    staging: Vec<(u64, u32, u64, Option<Checked>)>,
-    again: Vec<(u64, u32, u64, Option<Checked>)>,
-    fresh: Vec<(u64, u32, u64)>,
+    staging: Vec<(u64, u32, u64, KnownSlot)>,
+    again: Vec<(u64, u32, u64, KnownSlot)>,
+    fresh: Vec<(u64, u32, u64, KnownSlot)>,
 }
 
 impl Due {
     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
     #[cfg(test)]
     fn order(self, max: usize) -> Vec<(u32, u64)> {
-        self.ordered(max).0
+        self.ordered_full(max).0
     }
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    #[cfg(test)]
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let (order, known) = self.ordered_full(max);
+        (order, known.into_iter().map(|k| k.checked).collect())
+    }
+
+    /// [`Due::order`], and beside it [`KnownSlot`] (checked, mapped, enqueued_ms)
+    /// snapshotted under the same lock acquisition.
+    fn ordered_full(self, max: usize) -> (Vec<(u32, u64)>, Vec<KnownSlot>) {
         let Due { mut again, mut fresh, mut staging } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        let mut known: Vec<KnownSlot> = again.iter().map(|a| a.3).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(fresh[new].3);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(fresh[old].3);
             }
         }
         order.truncate(max);
-        known.resize(order.len(), None);
+        known.truncate(order.len());
         if !staging.is_empty() {
             staging.sort_unstable_by_key(|&(frame, slot, _, _)| (frame, slot));
             // Alternate the least recently retried slots with ordinary work.
@@ -1378,9 +1631,9 @@ impl Due {
                 } else {
                     regular.next().or_else(|| retries.next())
                 };
-                let Some((slot, check)) = item else { break };
+                let Some((slot, info)) = item else { break };
                 order.push(slot);
-                known.push(check);
+                known.push(info);
             }
             return (order, known);
         }
@@ -1389,33 +1642,38 @@ impl Due {
 }
 
 impl TextureQueue {
-    /// The entry of `index` if it is still the write the pass was handed.
-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
-        self.slots.get_mut(&index).filter(|w| w.write == write)
-    }
-
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        if self.same(index, write).is_some() {
+        if self.slots.get(&index).is_some_and(|w| w.write == write) {
             self.take_out(index);
         }
     }
 
     fn defer_staging(&mut self, index: u32, write: u64, frame: u64) {
-        if let Some(w) = self.same(index, write) {
+        if self.update_same(index, write, |w| {
             w.staging_retry = Some(frame);
             w.due = frame.saturating_add(1);
+        }) {
+            if self.held.remove(&index).is_some() {
+                self.sync_has_held();
+            }
+            STREAM_QUEUE_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(w) = self.same(index, write) {
+        if self.update_same(index, write, |w| {
             w.staging_retry = None;
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
             w.checked = (0, 0, 0, 0, 0);
+        }) {
+            if self.held.remove(&index).is_some() {
+                self.sync_has_held();
+            }
+            STREAM_QUEUE_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1423,28 +1681,31 @@ impl TextureQueue {
     /// not handed out again before frame `due`, or before the card has
     /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
     /// is not a slot "waiting for its memory", and when it is due it has
-    /// its old place among the slots never looked at. (It stayed due, so
-    /// every pass on a full card looked at the same few hundred slots
-    /// again and stopped there, and the slots behind them were never
-    /// reached: the ones whose host copy exists and only wants bringing up
-    /// to date, and the ones whose memory went, which is what lets host
-    /// copies go and makes room.)
+    /// its old place among the slots never looked at.
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(w) = self.same(index, write) {
+        if self.update_same(index, write, |w| {
             w.staging_retry = None;
             w.due = w.due.max(due);
+        }) {
             self.held.insert(index, write);
+            self.sync_has_held();
+            STREAM_QUEUE_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
     fn room(&mut self, frame: u64) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
         let held = std::mem::take(&mut self.held);
+        self.sync_has_held();
         let mut back = 0;
         for (index, write) in held {
-            if let Some(w) = self.same(index, write) {
+            if self.update_same(index, write, |w| {
                 w.due = w.due.min(frame);
+            }) {
                 back += 1;
             }
         }
@@ -1454,10 +1715,13 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(w) = self.same(index, write) {
+        if self.update_same(index, write, |w| {
             w.staging_retry = None;
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
             w.checked = (0, 0, 0, 0, 0);
+        }) && self.held.remove(&index).is_some()
+        {
+            self.sync_has_held();
         }
     }
 
@@ -1467,10 +1731,13 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(w) = self.same(index, write) {
+        if self.update_same(index, write, |w| {
             w.staging_retry = None;
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+        }) && self.held.remove(&index).is_some()
+        {
+            self.sync_has_held();
         }
     }
 
@@ -1485,10 +1752,21 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
+        STREAM_QUEUE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { staging_retry: None, due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let enqueued_ms = crate::host::now_ms();
+        self.put(index, Waiting {
+            staging_retry: None,
+            due,
+            written: frame,
+            write,
+            looks: 0,
+            mapped: 0,
+            checked: (0, 0, 0, 0, 0),
+            enqueued_ms,
+        });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1541,6 +1819,9 @@ impl TextureQueue {
         };
         if w.mapped > 0 || w.checked.2 != 0 {
             return;
+        }
+        if w.enqueued_ms > 0 {
+            ADMISSION_LATENCY.record(crate::host::now_ms().saturating_sub(w.enqueued_ms));
         }
         let (which, frames) = if w.looks == 0 {
             (0, frame.saturating_sub(w.due.max(w.written)))
@@ -2107,6 +2388,7 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let has_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -2128,6 +2410,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            away_count: std::sync::atomic::AtomicUsize::new(0),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2135,8 +2418,9 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: Mutex::new(TextureQueue::with_marks_and_held(marks.clone(), has_held.clone())),
             marks,
+            has_held,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2388,10 +2672,17 @@ impl HostHeap {
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<KnownSlot>, [u64; 6]) {
         let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
-        let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
+        let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered_full(max) };
         (order, known, census)
+    }
+
+    /// Lock-free check for whether host slot `index` currently holds no made
+    /// descriptor (`made == 0`). Used on the `!room` fast path so unmade slots
+    /// are held back without redundant view/memory queries.
+    pub(crate) fn texture_slot_is_unmade(&self, index: u32) -> bool {
+        self.made.get(index) == Some(0)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -2447,10 +2738,12 @@ impl HostHeap {
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.queue(super::queue_site::OTHER);
         textures
-            .slots
-            .iter()
-            .filter(|(_, w)| w.due <= frame)
-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|&(_, index)| {
+                let w = textures.slots.get(&index)?;
+                Some((index, w.mapped > 0 || w.checked.2 != 0))
+            })
             .collect()
     }
 
@@ -2508,6 +2801,10 @@ impl HostHeap {
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
+        if !self.has_held.load(std::sync::atomic::Ordering::Acquire) {
+            not_taken(super::queue_site::MADE_DUE);
+            return 0;
+        }
         self.queue(super::queue_site::MADE_DUE).room(frame)
     }
 
@@ -2812,6 +3109,9 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2823,10 +3123,12 @@ impl HostHeap {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
                 }
                 _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
                     return false;
                 }
             }
@@ -2916,8 +3218,15 @@ impl HostHeap {
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
+        let asked_ms = crate::host::now_ms();
+        let enqueued_ms = CURRENT_ENQUEUED_MS.get();
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+            if asked_ms > 0 {
+                UPLOAD_COMPLETE_LATENCY.record(crate::host::now_ms().saturating_sub(asked_ms));
+            }
+            // `asked_ms: 0` on the queued flip so `texture_slots_flip` does not
+            // double-count GPU upload completion already recorded here.
+            let flip = Flip { after: 0, heap, index, handle, key, late, asked_ms: 0, enqueued_ms };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -2946,12 +3255,14 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
+        let asked_ms = crate::host::now_ms();
+        let enqueued_ms = CURRENT_ENQUEUED_MS.get();
         {
             let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
+                flip: Flip { after: 0, heap, index, handle, key, late, asked_ms, enqueued_ms },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -3106,7 +3417,11 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        let flip_now_ms = crate::host::now_ms();
         for f in ready {
+            if f.asked_ms > 0 {
+                UPLOAD_COMPLETE_LATENCY.record(flip_now_ms.saturating_sub(f.asked_ms));
+            }
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
@@ -3143,6 +3458,9 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                if f.enqueued_ms > 0 {
+                    READY_LATENCY.record(flip_now_ms.saturating_sub(f.enqueued_ms));
+                }
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3225,9 +3543,13 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
+        if self.away_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
         let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
         if !away.is_empty() {
             away.remove(&index);
+            self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -4119,7 +4441,16 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                let flip = Flip {
+                    after,
+                    heap: std::ptr::from_ref(self) as usize,
+                    index,
+                    handle,
+                    key,
+                    late,
+                    asked_ms: crate::host::now_ms(),
+                    enqueued_ms: CURRENT_ENQUEUED_MS.get(),
+                };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -7143,12 +7474,12 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), asked_ms: 0, enqueued_ms: 0 },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), asked_ms: 0, enqueued_ms: 0 },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -7170,7 +7501,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), asked_ms: 0, enqueued_ms: 0 },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -7197,5 +7528,336 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+#[cfg(test)]
+mod stage03_queue_tests {
+    use super::*;
+
+    /// Verifies that the `by_due` secondary index and incremental `census_counts`
+    /// match the full-scan `census()` and produce exact `KnownSlot` snapshots across
+    /// thousands of randomized queue state transitions.
+    #[test]
+    fn indexed_queue_matches_full_scan_under_randomized_transitions() {
+        let marks = std::sync::Arc::new(QueueMarks::new(512));
+        let has_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut q = TextureQueue::with_marks_and_held(marks.clone(), has_held.clone());
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..2000u64 {
+            let frame = 10 + step / 10;
+            let slot = (next() % 256) as u32;
+            let op = next() % 11;
+            let cur_write = q.slots.get(&slot).map(|w| w.write).unwrap_or(0);
+            match op {
+                0 | 1 => q.written(slot, frame, frame + (next() % 5), false),
+                2 => q.written(slot, frame, frame + (next() % 5), true),
+                3 => q.changed(slot, frame, frame + (next() % 3)),
+                4 if cur_write != 0 => q.later(slot, cur_write, frame, 64),
+                5 if cur_write != 0 => q.hold(slot, cur_write, frame + 20),
+                6 => {
+                    let _ = q.room(frame);
+                }
+                7 if cur_write != 0 => q.partly(slot, cur_write, frame + 1, 4096 + (next() % 65536)),
+                8 if cur_write != 0 => q.recheck(slot, cur_write, frame + 4, (0x1000, 4096), 7, 0, frame),
+                9 if cur_write != 0 => q.defer_staging(slot, cur_write, frame),
+                10 => {
+                    if cur_write != 0 && next() % 2 == 0 {
+                        q.done(slot, cur_write);
+                    } else {
+                        q.remove(slot);
+                    }
+                }
+                _ => {}
+            }
+            if step % 25 == 0 {
+                assert_eq!(q.by_due.len(), q.slots.len(), "by_due size drift at step {step}");
+                assert_eq!(
+                    has_held.load(std::sync::atomic::Ordering::Acquire),
+                    !q.held.is_empty(),
+                    "has_held drift at step {step}"
+                );
+                let (due, census) = q.due_and_census(frame);
+                assert_eq!(census, q.census(frame), "census mismatch at step {step}");
+                let (order, known) = due.ordered_full(512);
+                assert_eq!(order.len(), known.len());
+                for (&(idx, w), k) in order.iter().zip(&known) {
+                    assert_eq!(marks.get(idx), Some(w), "marks mismatch for slot {idx}");
+                    assert_eq!(k.checked, q.checked(idx), "checked mismatch for slot {idx}");
+                    assert_eq!(k.mapped, q.mapped(idx), "mapped mismatch for slot {idx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn latency_ring_computes_exact_percentiles() {
+        let ring = LatencyRing::new();
+        for v in 1..=100u64 {
+            ring.record(v);
+        }
+        let (count, avg, p50, p95, p99, max_ms) = ring.take();
+        assert_eq!(count, 100);
+        assert_eq!(avg, 50);
+        assert_eq!(p50, 50);
+        assert_eq!(p95, 95);
+        assert_eq!(p99, 99);
+        assert_eq!(max_ms, 100);
+        assert_eq!(ring.take(), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn large_queue_25k_slots_fast_paths_and_cancellation() {
+        let marks = std::sync::Arc::new(QueueMarks::new(26_000));
+        let has_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut q = TextureQueue::with_marks_and_held(marks.clone(), has_held.clone());
+        // 25,000 queued slots: 24,750 future-due, 250 due at frame 100.
+        for i in 0..25_000u32 {
+            let due = if i < 250 { 100 } else { 200 + u64::from(i % 100) };
+            q.written(i, 50, due, false);
+        }
+        assert_eq!(q.by_due.len(), 25_000);
+        let (due, census) = q.due_and_census(100);
+        assert_eq!(census[0], 25_000);
+        assert_eq!(census[1], 250);
+        assert_eq!(census, q.census(100));
+        let (order, known) = due.ordered_full(4096);
+        assert_eq!(order.len(), 250);
+        assert_eq!(known.len(), 250);
+        // Coalescing (`seen = true`) keeps existing write number.
+        let prev_w = marks.get(10).unwrap();
+        q.written(10, 100, 100, true);
+        assert_eq!(marks.get(10), Some(prev_w));
+        // Overwrite cancels old write and updates `marks` so a stale pass entry is detectable.
+        q.written(10, 101, 101, false);
+        assert_ne!(marks.get(10), Some(prev_w));
+        // Removal cancels pending slot and clears `marks`.
+        q.remove(11);
+        assert_eq!(marks.get(11), Some(0));
+        // Hold + room transition updates `has_held`.
+        assert!(!has_held.load(std::sync::atomic::Ordering::Acquire));
+        let w12 = marks.get(12).unwrap();
+        q.hold(12, w12, 300);
+        assert!(has_held.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(q.room(105), 1);
+        assert!(!has_held.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn held_slot_cleared_on_later_partly_recheck_and_defer_staging() {
+        let marks = std::sync::Arc::new(QueueMarks::new(32));
+        let has_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut q = TextureQueue::with_marks_and_held(marks.clone(), has_held.clone());
+        for s in 0..4u32 {
+            q.written(s, 10, 10, false);
+            let w = marks.get(s).unwrap();
+            q.hold(s, w, 30);
+        }
+        assert!(has_held.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(q.held.len(), 4);
+        // Each slot ages out and transitions without `room()` firing: none may
+        // stay in `self.held`, and a subsequent `room()` must wake 0 slots.
+        q.later(0, marks.get(0).unwrap(), 30, 64);
+        q.partly(1, marks.get(1).unwrap(), 35, 4096);
+        q.recheck(2, marks.get(2).unwrap(), 90, (0x2000, 4096), 11, 0, 30);
+        q.defer_staging(3, marks.get(3).unwrap(), 30);
+        assert!(q.held.is_empty(), "non-hold transitions must evict stale `held` entries");
+        assert!(!has_held.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(q.room(31), 0, "room() must not prematurely wake transitioned slots");
+        // Slot 2 (recheck due at 90) must STILL not be due at frame 31.
+        let (due31, census31) = q.due_and_census(31);
+        assert_eq!(census31, q.census(31));
+        let (order, _) = due31.ordered_full(32);
+        assert!(!order.iter().any(|&(idx, _)| idx == 2), "recheck slot must stay due at 90");
+    }
+
+    #[test]
+    fn concurrent_fast_paths_hold_consistency_under_threaded_churn() {
+        let Some(heap) = HostHeap::new(false, 256) else {
+            return;
+        };
+        let heap = std::sync::Arc::new(heap);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for tid in 0..4u32 {
+            let h = heap.clone();
+            let stop = stop.clone();
+            writers.push(std::thread::spawn(move || {
+                let mut iter = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let slot = (tid * 32 + (iter % 32) as u32) % 128;
+                    let frame = 10 + (iter % 50);
+                    match iter % 5 {
+                        0 => h.queue_texture(slot, true, false, frame),
+                        1 => {
+                            let _ = h.texture_slot_gone(slot);
+                        }
+                        2 => h.texture_slot_here(slot),
+                        3 => {
+                            let _ = h.texture_slots_room(frame);
+                        }
+                        _ => {
+                            if let Some(w) = h.texture_slot_write(slot)
+                                && w != 0
+                            {
+                                h.texture_slot_held(slot, w, frame + 15);
+                            }
+                        }
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+        for step in 0..200u64 {
+            let frame = 10 + (step % 50);
+            let (order, known, _) = heap.texture_slots_due_known(frame, 128);
+            assert_eq!(order.len(), known.len());
+            for &(idx, _w) in &order {
+                let _ = heap.texture_slot_write(idx);
+                let _ = heap.texture_slot_is_unmade(idx);
+            }
+            if step % 10 == 0 {
+                let _ = heap.texture_slots_room(frame);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in writers {
+            t.join().unwrap();
+        }
+        // Final quiesced invariants must hold identically.
+        let q = heap.textures.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(q.by_due.len(), q.slots.len());
+        assert_eq!(
+            heap.has_held.load(std::sync::atomic::Ordering::Acquire),
+            !q.held.is_empty()
+        );
+        assert_eq!(q.due_and_census(100).1, q.census(100));
+    }
+
+    #[test]
+    fn streaming_telemetry_distinguishes_admission_upload_and_ready() {
+        // Drain any prior samples from earlier tests in the same process.
+        let _ = take_streaming_latencies();
+        ADMISSION_LATENCY.record(5);
+        ADMISSION_LATENCY.record(15);
+        UPLOAD_COMPLETE_LATENCY.record(40);
+        UPLOAD_COMPLETE_LATENCY.record(60);
+        READY_LATENCY.record(70);
+        READY_LATENCY.record(90);
+        let [admit, upload, ready] = take_streaming_latencies();
+        assert_eq!(admit, (2, 10, 5, 5, 5, 15));
+        assert_eq!(upload, (2, 50, 40, 40, 40, 60));
+        assert_eq!(ready, (2, 80, 70, 70, 70, 90));
+    }
+
+    #[test]
+    #[ignore = "Stage 03F queue scaling & lock contention benchmark: run with --ignored --nocapture"]
+    fn stage03_queue_contention_benchmark() {
+        const TOTAL: u32 = 25_000;
+        const DUE_COUNT: u32 = 250;
+        const PASSES: usize = 400;
+
+        let marks = std::sync::Arc::new(QueueMarks::new(TOTAL as usize));
+        let has_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut q = TextureQueue::with_marks_and_held(marks.clone(), has_held.clone());
+        for i in 0..TOTAL {
+            let due = if i < DUE_COUNT { 100 } else { 200 + u64::from(i % 200) };
+            q.written(i, 50, due, false);
+        }
+
+        // Baseline: full O(N) BTreeMap scan (pre-Stage-03 algorithm).
+        let t0 = std::time::Instant::now();
+        let mut baseline_seen = 0u64;
+        for _ in 0..PASSES {
+            let mut due_n = 0u64;
+            for (&_idx, w) in &q.slots {
+                if w.due <= 100 {
+                    due_n += 1;
+                }
+            }
+            baseline_seen += std::hint::black_box(due_n);
+        }
+        let baseline_us = t0.elapsed().as_micros() as u64;
+
+        // Stage 03: indexed O(K) `by_due` scan + incremental census.
+        let t1 = std::time::Instant::now();
+        let mut opt_seen = 0u64;
+        for _ in 0..PASSES {
+            let (due, census) = q.due_and_census(100);
+            std::hint::black_box(&due);
+            opt_seen += std::hint::black_box(census[1]);
+        }
+        let opt_us = t1.elapsed().as_micros() as u64;
+        assert_eq!(baseline_seen, opt_seen);
+
+        // Multi-thread mutex contention comparison (4 writers + 1 pass reader).
+        let run_contention = |use_indexed: bool| -> (u64, u64) {
+            let q = std::sync::Arc::new(std::sync::Mutex::new({
+                let m = std::sync::Arc::new(QueueMarks::new(TOTAL as usize));
+                let hh = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut tq = TextureQueue::with_marks_and_held(m, hh);
+                for i in 0..TOTAL {
+                    let due = if i < DUE_COUNT { 100 } else { 200 + u64::from(i % 200) };
+                    tq.written(i, 50, due, false);
+                }
+                tq
+            }));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer_wait_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut threads = Vec::new();
+            for tid in 0..4u32 {
+                let q = q.clone();
+                let stop = stop.clone();
+                let wait = writer_wait_ns.clone();
+                threads.push(std::thread::spawn(move || {
+                    let mut i = tid;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let s = std::time::Instant::now();
+                        let mut guard = q.lock().unwrap();
+                        wait.fetch_add(s.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        guard.written(i % 1024, 100, 250, true);
+                        drop(guard);
+                        i = i.wrapping_add(4);
+                    }
+                }));
+            }
+            let pass_start = std::time::Instant::now();
+            for _ in 0..PASSES {
+                let guard = q.lock().unwrap();
+                if use_indexed {
+                    std::hint::black_box(guard.due_and_census(100));
+                } else {
+                    let mut n = 0u64;
+                    for (&_idx, w) in &guard.slots {
+                        if w.due <= 100 {
+                            n += 1;
+                        }
+                    }
+                    std::hint::black_box(n);
+                }
+            }
+            let pass_ms = pass_start.elapsed().as_micros() as u64;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for t in threads {
+                t.join().unwrap();
+            }
+            (pass_ms, writer_wait_ns.load(std::sync::atomic::Ordering::Relaxed) / 1000)
+        };
+        let (base_pass_us, base_wait_us) = run_contention(false);
+        let (opt_pass_us, opt_wait_us) = run_contention(true);
+        println!(
+            "STAGE03_QUEUE_BENCH: slots={TOTAL} due={DUE_COUNT} passes={PASSES} | \
+             scan_us baseline={baseline_us} stage03={opt_us} speedup={:.2}x | \
+             contended_pass_us baseline={base_pass_us} stage03={opt_pass_us} | \
+             writer_wait_us baseline={base_wait_us} stage03={opt_wait_us} reduction={:.1}%",
+            baseline_us as f64 / opt_us.max(1) as f64,
+            100.0 * (1.0 - opt_wait_us as f64 / base_wait_us.max(1) as f64)
+        );
     }
 }

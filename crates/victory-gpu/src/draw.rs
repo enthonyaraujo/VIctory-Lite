@@ -1084,6 +1084,14 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Low-overhead pass optimization counters (Stage 03B/03E), reset every 5s:
+/// `[0]` obsolete/stale queue writes skipped before work,
+/// `[1]` unmade slots fast-held when `!room` (skipped `mapped_bytes`/view),
+/// `[2]` per-pass `mapped_bytes` cache hits,
+/// `[3]` per-pass duplicate-resource upload deduplications,
+/// `[4]` per-slot `texture_slot_mapped` lock acquisitions avoided via `KnownSlot`,
+/// `[5]` per-pass recheck `fingerprint` cache hits.
+pub(crate) static STREAM_PASS_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -3235,6 +3243,20 @@ impl State {
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        let mut mapped_cache: std::collections::HashMap<(u64, u64), u64> = std::collections::HashMap::new();
+        let mut fp_cache: std::collections::HashMap<(u64, u64), u64> = std::collections::HashMap::new();
+        // Keyed by `(resource, host_copy_serial)` so any mid-pass eviction,
+        // recreation, or mip-base growth of the host copy misses cleanly.
+        let mut pass_uploaded: std::collections::HashMap<
+            (usize, u64),
+            (u32, Option<std::sync::Arc<crate::texture::ahead::Job>>, Option<(u64, u64, u64)>),
+        > = std::collections::HashMap::new();
+        struct EnqueuedGuard;
+        impl Drop for EnqueuedGuard {
+            fn drop(&mut self) {
+                crate::descriptor::host::set_current_enqueued_ms(0);
+            }
+        }
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
@@ -3243,6 +3265,20 @@ impl State {
                 served = false;
                 break;
             }
+            crate::descriptor::host::set_current_enqueued_ms(knew.enqueued_ms);
+            let _enq_guard = EnqueuedGuard;
+            // Cancel obsolete/superseded writes immediately before any view or
+            // memory query when lock-free queue marks already show a newer write
+            // or removal (e.g. served by a concurrent table read or overwritten).
+            let batching = queue_batch();
+            let live_write = if batching { host.texture_slot_write(index) } else { None };
+            if let Some(cur) = live_write
+                && cur != write
+            {
+                STREAM_PASS_STATS[0].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let same_write = batching && live_write == Some(write);
             outcome(slot_outcome::TAKEN);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3272,12 +3308,29 @@ impl State {
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
-            let checked = match knew {
-                knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
-                _ => rest(0, || host.texture_slot_checked(index)),
+            let checked = if same_write {
+                knew.checked
+            } else {
+                rest(0, || host.texture_slot_checked(index))
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
+                // Skip `fp_cache` during exact bakes and on the final recheck
+                // look (`looks + 1 >= RECHECK_FRAMES.len()`) so a final check
+                // before `Told::Done(None)` always reads live title memory.
+                let may_cache_fp = !baking && RECHECK_FRAMES.get(usize::from(looks) + 1).is_some();
+                let looked = match may_cache_fp.then(|| fp_cache.get(&(at, len)).copied()).flatten() {
+                    Some(cached) => {
+                        STREAM_PASS_STATS[5].fetch_add(1, Ordering::Relaxed);
+                        cached
+                    }
+                    None => {
+                        let v = timed(0, || crate::texture::fingerprint(at, len));
+                        if !baking {
+                            fp_cache.insert((at, len), v);
+                        }
+                        v
+                    }
+                };
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
@@ -3312,6 +3365,25 @@ impl State {
                     );
                 }
             }
+            // Fast path when the card has no room: an unmade slot (`made == 0`)
+            // holds no host copy to reclaim (`texture_slot_gone` is a no-op)
+            // and cannot satisfy `reupload_when_full`. Holding it immediately
+            // avoids redundant view lookups and `mapped_bytes` queries while
+            // slots that DO hold a host copy still run reclamation/re-upload.
+            if !room && !baking && checked.is_none() && host.texture_slot_is_unmade(index) {
+                STREAM_PASS_STATS[1].fetch_add(1, Ordering::Relaxed);
+                refused += 1;
+                outcome(slot_outcome::HELD);
+                if full_card_pass() {
+                    tells.tell(index, write, Told::Held(frame + most));
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
+            }
             let mut partly = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
@@ -3320,7 +3392,19 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
-                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                let mapped = match (!baking).then(|| mapped_cache.get(&(address, len)).copied()).flatten() {
+                    Some(cached) => {
+                        STREAM_PASS_STATS[2].fetch_add(1, Ordering::Relaxed);
+                        cached
+                    }
+                    None => {
+                        let m = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                        if !baking {
+                            mapped_cache.insert((address, len), m);
+                        }
+                        m
+                    }
+                };
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
@@ -3332,7 +3416,13 @@ impl State {
                 rest(0, || host.texture_slot_here(index));
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                    let prev_mapped = if same_write {
+                        STREAM_PASS_STATS[4].fetch_add(1, Ordering::Relaxed);
+                        knew.mapped
+                    } else {
+                        rest(0, || host.texture_slot_mapped(index))
+                    };
+                    if mapped <= prev_mapped {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
                         tells.tell(index, write, Told::Later(frame, most));
@@ -3481,6 +3571,64 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // Per-pass deduplication: another due slot in this same non-bake
+            // pass already recorded a whole upload of this exact `(resource,
+            // copy.serial)` covering `first..` (verified against `staged_from`,
+            // not just requested `first`). Publish this slot's descriptor at
+            // the matching fence and skip redundant hashing/staging.
+            let copy_serial = if !baking && !tabled && !pass_uploaded.is_empty() {
+                crate::resource::made_copy(resource).map(|c| c.serial)
+            } else {
+                None
+            };
+            if !baking
+                && !tabled
+                && let Some(serial) = copy_serial
+                && let Some((prev_first, ahead_job, prev_mem)) = pass_uploaded.get(&(resource as usize, serial)).cloned()
+                && prev_first <= first
+            {
+                STREAM_PASS_STATS[3].fetch_add(1, Ordering::Relaxed);
+                outcome(slot_outcome::SAME);
+                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+                    if let Some(copy) = crate::resource::host_copy(resource) {
+                        sync.keep.push(copy);
+                    }
+                    sync.publish.push((index, handle, key));
+                } else if let Some(job) = ahead_job {
+                    if (late || shows_other) && let Some(handle) = heap.handle(index) {
+                        rest(3, || host.texture_slot_show_ahead(&job, index, handle));
+                    } else {
+                        at_once(false);
+                    }
+                } else {
+                    if shows_other && let Some(handle) = heap.handle(index) {
+                        shown(2, || host.texture_slot_flip(list, index, handle));
+                    }
+                    if late && let Some(handle) = heap.handle(index) {
+                        shown(1, || host.texture_slot_show_after(list, index, handle));
+                    }
+                }
+                let again = partly.map(|mapped| (frame + 1, mapped));
+                let memory = if again.is_none() && heap_recheck() {
+                    if prev_first == first && prev_mem.is_some() {
+                        prev_mem
+                    } else {
+                        rest(2, || {
+                            crate::texture::title_span(resource, first).map(|(at, len)| {
+                                let print = *fp_cache.entry((at, len)).or_insert_with(|| crate::texture::fingerprint(at, len));
+                                (at, len, print)
+                            })
+                        })
+                    }
+                } else {
+                    None
+                };
+                tells.tell(index, write, match memory {
+                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                    None => Told::Done(again),
+                });
+                continue;
+            }
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -3640,8 +3788,38 @@ impl State {
                 } else {
                     None
                 };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    let print = *fp_cache.entry((at, len)).or_insert_with(|| crate::texture::fingerprint(at, len));
+                    (at, len, print)
+                })
             });
+            let ahead_job = ahead.as_ref().map(|a| {
+                let (crate::texture::ahead::Taken::New(job) | crate::texture::ahead::Taken::Known(job)) = a;
+                job.clone()
+            });
+            // Record in `pass_uploaded` only for whole non-bake uploads, keyed
+            // by `(resource, copy.serial)` with the *actual* `staged_from` mip
+            // (respecting any Stage 03D one-shot `on_demand` trimming).
+            if !baking
+                && again.is_none()
+                && let Some(copy) = crate::resource::made_copy(resource)
+            {
+                let actual_first = if ahead_job.is_some() {
+                    first
+                } else {
+                    crate::texture::staged_from(resource).max(first)
+                };
+                if actual_first != u32::MAX {
+                    pass_uploaded
+                        .entry((resource as usize, copy.serial))
+                        .and_modify(|e| {
+                            if actual_first < e.0 {
+                                *e = (actual_first, ahead_job.clone(), memory);
+                            }
+                        })
+                        .or_insert((actual_first, ahead_job, memory));
+                }
+            }
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
