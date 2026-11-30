@@ -24,9 +24,10 @@
 - Stage 02.2 makes adaptive memory experimental (`VICTORY_ADAPTIVE_MEMORY=1` opt-in; unset or `0` selects conventional allocation). Required-transfer error propagation and validation before queue submission apply in both modes.
 - Controlled D3D12 A/B validation (29/11/2026) confirmed `-120 MiB` scratch/private/shared VRAM under fixed high pressure, `-52%` to `-97.2%` fewer buffer creations, and `24/24` integrity/staging/OOM checks passing; `VICTORY_ADAPTIVE_MEMORY` remains **disabled by default** pending paired in-scene A/B validation, mixed-load peak refinement (`+16.6/+20.0 MiB`), and long-session stability tests. See [ETAPA-02-GERENCIAMENTO-MEMORIA.md](optimization/ETAPA-02-GERENCIAMENTO-MEMORIA.md), [ETAPA-02.1-VALIDACAO.md](optimization/ETAPA-02.1-VALIDACAO.md), and [ETAPA-02.2-ESTABILIZACAO.md](optimization/ETAPA-02.2-ESTABILIZACAO.md).
 
-### Stage 03 — Adaptive Texture Management & Streaming (`Etapa 03`)
-- Improve texture queue admission, priority scheduling, and bindless slot eviction/mip demotion under tight VRAM budgets.
-- Minimize pool fragmentation and `MakeResident` latency spikes while preserving texture completeness.
+### Stage 03 — Adaptive Texture Management & Streaming (`Etapa 03`) — *Implemented & synthetically validated (awaiting in-scene validation & commit approval)*
+- Audited texture streaming (`TextureQueue`, `draw.rs`, `tiles.rs`, `texture.rs`, `resource.rs`, `pool.rs`) and eliminated proven bottlenecks: O(K) `by_due` queue indexing + incremental census (`16.6x–17.2x` faster scans on 25k slots, `-83%` to `-90.3%` concurrent lock wait), lock-free `KnownSlot`/`has_held`/`away_count`/`unmade` fast paths, obsolete-write cancellation, and per-pass deduplication.
+- Added best-fit tile heap packing, per-heap batched `UpdateTileMappings` (`-75.6%` calls, `1.81x–1.87x` faster on RTX 3050), zero-VRAM `ReuseExistingOnly` tile promotion under `!room` (`16/16` promoted with `0 B` heap growth), one-shot `on_demand` trimmed staging (`-98.3%` redundant bytes on 1024×1024 mips `3..10`), `written_mips` zero-fill avoidance, unmapped `PreludeUpload` copy skipping, and 5-second streaming telemetry (with admission latency P50/P95/P99).
+- Validated across the full workspace suite (`1,151` passed, `0` failed), pixel-exact RGBA8 RTX 3050 readback, and both `VICTORY_ADAPTIVE_MEMORY=0` (default) and `1`; interactive in-scene paired validation remains pending. See [ETAPA-03-STREAMING-TEXTURAS.md](optimization/ETAPA-03-STREAMING-TEXTURAS.md).
 
 ### Stage 04 — Refresh & Submission Thread Optimization (`Etapa 04`)
 - Attack CPU overhead in `victory-submit`, specifically eliminating redundant no-copy resource refreshes and reducing lock contention (`submission lock`, `TextureQueue lock`).
