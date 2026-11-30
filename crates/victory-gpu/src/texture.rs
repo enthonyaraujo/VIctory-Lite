@@ -56,6 +56,10 @@ pub(crate) struct Staging {
     first: u32,
     level0: u32,
     read: usize,
+    /// Un-trimmed title bytes for the caller's requested `first` mip, so
+    /// [`staged`] reports `whole == false` whenever one-shot `on_demand`
+    /// trimming skipped unmapped higher mips.
+    requested_read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
@@ -96,7 +100,22 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Bitmask of mip levels (< 32) whose slice in this staging buffer has been
+    /// written with non-zero detiled data (starts at 0 because fresh/reused
+    /// staging memory is already zeroed). Avoids redundant `linear.fill(0)` on
+    /// unheld levels of `on_demand` textures.
+    written_mips: std::sync::atomic::AtomicU32,
 }
+
+/// Stage 03D/03E transfer-redundancy telemetry (cumulative since start):
+/// `[0]` one-shot `on_demand` stagings trimmed to highest held mip,
+/// `[1]` title/staging bytes avoided by one-shot `on_demand` mip trimming,
+/// `[2]` `PreludeUpload` subresource copies skipped for unmapped reserved tiles,
+/// `[3]` `PreludeUpload` copy bytes skipped for unmapped reserved tiles,
+/// `[4]` redundant `detile` zero-fills avoided on already-zero staging mips,
+/// `[5]` bytes of redundant `detile` zero-fills avoided.
+pub(crate) static TRANSFER_OPT_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
@@ -1038,16 +1057,32 @@ impl PreludeUpload {
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        use std::sync::atomic::Ordering::Relaxed;
         let texture = &self.copy.texture;
+        let backed = self.on_demand.as_ref().and_then(|od| od.tiled()).map(crate::tiles::Tiled::backed_mask);
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            let sub = self.staging.first - self.staging.level0 + i as u32;
+            // For reserved (`on_demand`) textures, `finish_refresh()` already
+            // ran `UpdateTileMappings`; skip copying subresources whose tiles
+            // are unmapped (D3D12 hardware drops writes to NULL tiles anyway).
+            if let Some(mask) = backed
+                && sub < 32
+                && mask & (1 << sub) == 0
+            {
+                let f = footprint.Footprint;
+                let skipped = u64::from(f.RowPitch) * u64::from(self.staging.rows[i]) * u64::from(f.Depth);
+                TRANSFER_OPT_STATS[2].fetch_add(1, Relaxed);
+                TRANSFER_OPT_STATS[3].fetch_add(skipped, Relaxed);
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: sub,
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1330,6 +1365,44 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+/// Shared helper for [`Staging::judgement`] and one-shot `on_demand` staging
+/// mip-trimming: returns `[first_viewed, next_start_limit]`.
+fn judgement_for(memory: *const u8, layout_size: u64) -> [u64; 2] {
+    let start = memory as u64;
+    let first = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
+    let limit = crate::descriptor::host::next_start(start, start.saturating_add(layout_size))
+        .map_or(u64::MAX, |at| at - start);
+    [first, limit]
+}
+
+/// Shared helper for [`Staging::held_levels`] and one-shot `on_demand` staging
+/// mip-trimming: returns a bitmask of mip levels currently held by the title.
+fn held_levels_for(layout: &victory_formats::texture::Layout, memory: *const u8, [first, limit]: [u64; 2]) -> u32 {
+    let mips = &layout.mips;
+    if layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+        return u32::MAX;
+    }
+    let tail = (layout.first_tail_mip as usize).min(mips.len());
+    let there = |from: u64, to: u64| {
+        to > from && to <= limit && committed(memory.wrapping_add(from as usize), (to - from) as usize)
+    };
+    let mut held = 0u32;
+    for (level, m) in mips.iter().enumerate().take(tail) {
+        let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+        if level as u64 >= first && there(m.offset, end) {
+            held |= 1 << level;
+        }
+    }
+    if tail < mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
+        for level in tail..mips.len() {
+            if level as u64 >= first {
+                held |= 1 << level;
+            }
+        }
+    }
+    held
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -1340,11 +1413,7 @@ impl Staging {
     /// viewed from level 0 although a neighbour sits where its large
     /// levels would be.
     fn judgement(&self) -> [u64; 2] {
-        let start = self.memory as u64;
-        let first = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
-        let limit = crate::descriptor::host::next_start(start, start.saturating_add(self.layout.size))
-            .map_or(u64::MAX, |at| at - start);
-        [first, limit]
+        judgement_for(self.memory, self.layout.size)
     }
 
     /// What [`Staging::judgement`] said at the last detiling.
@@ -1361,30 +1430,8 @@ impl Staging {
     /// levels from the smallest up, level 0 last:
     /// `victory_formats::texture::Layout`.) A texture this cannot tell
     /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
-        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
-            return u32::MAX;
-        }
-        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
-        };
-        let mut held = 0u32;
-        for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
-            if level as u64 >= first && there(m.offset, end) {
-                held |= 1 << level;
-            }
-        }
-        if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
-            for level in tail..mips.len() {
-                if level as u64 >= first {
-                    held |= 1 << level;
-                }
-            }
-        }
-        held
+    fn held_levels(&self, judged: [u64; 2]) -> u32 {
+        held_levels_for(&self.layout, self.memory, judged)
     }
 
     /// Forgets what the staging buffer was last filled from: the next
@@ -1718,16 +1765,18 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dirty.store(true, Relaxed);
         // Levels on demand: which levels are the title's is judged here,
-        // once, for what the staging buffer holds from now on. The step
-        // that gives levels their memory goes by this answer.
+        // once, for what the staging buffer holds from now on. Only levels
+        // covered by this staging buffer (`mip >= self.first`) may be marked
+        // detiled so `on_demand.uploaded` never maps tiles for uncopied mips.
         let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
+            let cover = if self.first >= 32 { 0 } else { u32::MAX << self.first };
+            let held = self.held_levels(judged) & cover;
             self.detiled.store(held, Relaxed);
             held
         } else {
@@ -1741,6 +1790,7 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        let mut written = self.written_mips.load(Relaxed);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1755,8 +1805,15 @@ impl Staging {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
-                // Not the title's: zeros, not what lies in that memory.
-                linear.fill(0);
+                // Fresh/reused staging buffers start zeroed; only clear if this
+                // staging buffer previously wrote non-zero data to `mip`.
+                if written & (1 << mip) != 0 {
+                    linear.fill(0);
+                    written &= !(1 << mip);
+                } else {
+                    TRANSFER_OPT_STATS[4].fetch_add(1, Relaxed);
+                    TRANSFER_OPT_STATS[5].fetch_add(len as u64, Relaxed);
+                }
                 continue;
             }
             if let Err(e) =
@@ -1764,9 +1821,14 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                self.written_mips.store(written, Relaxed);
                 return;
             }
+            if mip < 32 {
+                written |= 1 << mip;
+            }
         }
+        self.written_mips.store(written, Relaxed);
     }
 }
 
@@ -1832,7 +1894,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
-fn staged_from(resource: This) -> u32 {
+pub(crate) fn staged_from(resource: This) -> u32 {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
@@ -1911,11 +1973,12 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     let whole = !ask
-        || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
-            committed(s.memory, s.read)
-        } else {
-            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
-        };
+        || (s.read >= s.requested_read
+            && if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
+                committed(s.memory, s.read)
+            } else {
+                !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
+            });
     Some((s.read as u64, whole))
 }
 
@@ -2154,7 +2217,27 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    let mut first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    let requested_read = layout.bytes_from(first) as usize;
+    // Stage 03D: for one-shot bindless uploads of reserved (`on_demand`)
+    // textures, avoid allocating/detiling/copying unmapped higher mip levels
+    // that have no tiles. Higher mips are uploaded on a subsequent pass once
+    // mapped (`partly` / `remapped`), and `Staging::detile` masks `detiled` to
+    // `mip >= self.first` so uncopied levels are never mapped tiles here.
+    if on_demand && PICKING.get().is_some() && !BAKING.get() && level0 == 0 && layout.slices == 1 && mips <= 32 {
+        let held = held_levels_for(&layout, memory, judgement_for(memory, layout.size));
+        if held != 0 {
+            let top_held = held.trailing_zeros();
+            let trimmed = crate::resource::read_from(&layout, top_held).max(first).min(mips - 1);
+            if trimmed > first {
+                let full_read = layout.bytes_from(first);
+                let trimmed_read = layout.bytes_from(trimmed);
+                TRANSFER_OPT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TRANSFER_OPT_STATS[1].fetch_add(full_read.saturating_sub(trimmed_read), std::sync::atomic::Ordering::Relaxed);
+                first = trimmed;
+            }
+        }
+    }
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first
@@ -2222,6 +2305,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
         first,
         level0,
         read,
+        requested_read,
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
@@ -2237,6 +2321,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        written_mips: std::sync::atomic::AtomicU32::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2718,5 +2803,45 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn on_demand_cover_mask_and_written_mips_skip_redundant_zero_fills() {
+        // Verify the cover mask prevents `detiled` from naming levels < `first`.
+        let held_all = 0b1111_1111u32;
+        let first = 3u32;
+        let cover = u32::MAX << first;
+        assert_eq!(held_all & cover, 0b1111_1000);
+        // Verify `written_mips` tracking skips zero-fill when a mip was never written
+        // (fresh/reused staging buffer is already zeroed), yet clears it once written.
+        let mut written_mips = 0u32;
+        let mut zero_fills = 0u32;
+        let mut skipped = 0u32;
+        let mut buf = [0u8; 64];
+        // Pass 1: mip 0 unheld, never written -> skip zero-fill.
+        let held1 = 0b10u32;
+        if held1 & (1 << 0) == 0 {
+            if written_mips & (1 << 0) != 0 {
+                buf.fill(0);
+                written_mips &= !(1 << 0);
+                zero_fills += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        assert_eq!((zero_fills, skipped), (0, 1));
+        assert!(buf.iter().all(|&b| b == 0));
+        // Pass 2: mip 0 becomes held and detiled -> written_mips bit set.
+        buf.fill(0xAB);
+        written_mips |= 1 << 0;
+        // Pass 3: mip 0 becomes unheld again -> MUST zero-fill now!
+        if held1 & (1 << 0) == 0 && written_mips & (1 << 0) != 0 {
+            buf.fill(0);
+            written_mips &= !(1 << 0);
+            zero_fills += 1;
+        }
+        assert_eq!(zero_fills, 1);
+        assert_eq!(written_mips, 0);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

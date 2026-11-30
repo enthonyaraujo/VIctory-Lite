@@ -1360,4 +1360,35 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+
+    /// Stage 03 regression (Point 5): a reused staging slice — including
+    /// non-512-aligned sizes and partial overlap across previously written
+    /// residual non-zero regions (`start < used_to`) — is always zeroed before
+    /// being handed to `Staging::detile`, so `written_mips` skipping zero-fills
+    /// on fresh `Staging` buffers can never expose stale bytes.
+    #[test]
+    fn reused_staging_slice_clears_nonzero_residual_bytes_with_partial_overlap() {
+        let Some(host) = crate::host::host() else { return };
+        // SAFETY: mapped staging slices owned exclusively by this test.
+        unsafe {
+            let (p1, _, at1, d1) = staging(host, 6_000, (9001, 1)).unwrap().unwrap();
+            let (p2, _, at2, d2) = staging(host, 6_000, (9002, 1)).unwrap().unwrap();
+            std::ptr::write_bytes(d1, 0xA5, 6_000u64.next_multiple_of(512) as usize);
+            std::ptr::write_bytes(d2, 0x5A, 6_000u64.next_multiple_of(512) as usize);
+            let _ = (at1, at2);
+            drop(p1);
+            drop(p2);
+            lock(&STAGING).rested(u64::MAX);
+            // Request a larger slice spanning both previously dirty pieces
+            // (non-512-aligned requested size 10_333 -> rounded to 10_752).
+            let (p3, _, at3, d3) = staging(host, 10_333, (9003, 1)).unwrap().unwrap();
+            assert!(at3.is_multiple_of(512));
+            let rounded = 10_333u64.next_multiple_of(512) as usize;
+            assert!(
+                (0..rounded).all(|i| *d3.add(i) == 0),
+                "reused overlapping staging slice must be completely zero-initialized"
+            );
+            drop(p3);
+        }
+    }
 }
