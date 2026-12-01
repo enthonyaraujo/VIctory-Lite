@@ -45,6 +45,9 @@
 - Audit allocation ownership, reuse, quarantine and fence lifetimes. Use effective DXGI budgets to size idle staging and limit speculative growth. Measure host and GPU memory pressure, texture queue progress and residency stalls.
 - Keep `VICTORY_RESIDENCY=1` experimental and `VICTORY_ADAPTIVE_MEMORY` disabled by default. Compare with the Stage 05 baseline at `9541d7b`. See [ETAPA-06-RESIDENCIA-MEMORIA.md](optimization/ETAPA-06-RESIDENCIA-MEMORIA.md).
 
+### Stage 06.1 — Performance Regression and Resource Retirement (`Etapa 06.1`)
+- Correlate gameplay stalls with CPU preparation, residency and retirement. Release eligible references in bounded batches on a separate worker, retaining the existing submission watermark and safety lag. See [ETAPA-06.1-REGRESSOES.md](optimization/ETAPA-06.1-REGRESSOES.md).
+
 ### Stage 07 — Shader & Pipeline Optimization (`Etapa 07`)
 - Measure cold and warm cache costs, peak compile memory, pipeline compilation concurrency and descriptor heap scanning. Reassess hardware-aware defaults after residency and scheduling validation.
 
