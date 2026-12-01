@@ -1681,10 +1681,58 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Lock-free atomic completion barrier for a `wide()` batch: workers decrement
+/// `left` atomically and only the last finisher acquires `lock` to notify `cv`.
+struct BatchDone {
+    left: AtomicUsize,
+    lock: Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl BatchDone {
+    fn new(count: usize) -> Self {
+        Self {
+            left: AtomicUsize::new(count),
+            lock: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn finish_one(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// One queued job in [`Workers`], avoiding double-boxing per job.
+struct QueuedJob {
+    job: Job,
+    done: Arc<BatchDone>,
+}
+
+/// Parallelism telemetry for `shadow::wide`:
+/// `[0]` active helper worker count, `[1]` max queue depth seen,
+/// `[2]` helper work microseconds, `[3]` caller join wait microseconds.
+static WIDE_TELEMETRY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Returns `(workers, max_queue_depth, work_us, wait_us)` for `shadow::wide`,
+/// resetting cumulative/peak counters.
+pub(crate) fn wide_metrics() -> (u64, u64, u64, u64) {
+    (
+        WIDE_TELEMETRY[0].load(Ordering::Relaxed),
+        WIDE_TELEMETRY[1].swap(0, Ordering::Relaxed),
+        WIDE_TELEMETRY[2].swap(0, Ordering::Relaxed),
+        WIDE_TELEMETRY[3].swap(0, Ordering::Relaxed),
+    )
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<QueuedJob>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1804,7 +1852,13 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        if crate::cores::auto_sizing_enabled() {
+            crate::cores::recommended_workers(crate::cores::PoolKind::Wide, crate::cores::topology())
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8)
+        }
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1818,14 +1872,16 @@ fn workers() -> &'static Workers {
         busy_at: AtomicU64::new(0),
     });
     STARTED.call_once(|| {
-        for i in 0..wide_threads() {
+        let count = wide_threads();
+        WIDE_TELEMETRY[0].store(count as u64, Ordering::Relaxed);
+        for i in 0..count {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     priority.keep();
-                    let job = 'found: loop {
+                    let item = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
@@ -1837,7 +1893,7 @@ fn workers() -> &'static Workers {
                                 std::hint::spin_loop();
                             }
                             turns = turns.wrapping_add(1);
-                            if turns % 16 == 0 {
+                            if turns.is_multiple_of(16) {
                                 std::thread::yield_now();
                             }
                         }
@@ -1857,8 +1913,11 @@ fn workers() -> &'static Workers {
                         // (Woken by `hot`, or for a job another took.)
                     };
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    let began = std::time::Instant::now();
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    (item.job)();
+                    WIDE_TELEMETRY[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    item.done.finish_one();
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                 }
             });
@@ -1878,27 +1937,16 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // Helpers woken: one for each job beyond the one this thread takes
-    // first, at most all of them. All were woken for every call (4 for 2
-    // jobs), and those that found nothing went back to sleep; a helper busy
-    // meanwhile looks at the queue before it sleeps again, and this thread
-    // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(BatchDone::new(jobs.len()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let added = jobs.len();
         for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back(QueuedJob { job, done: done.clone() });
         }
+        workers.there.fetch_add(added, Ordering::AcqRel);
+        WIDE_TELEMETRY[1].fetch_max(queue.len() as u64, Ordering::Relaxed);
     }
     if wake >= wide_threads() {
         workers.more.notify_all();
@@ -1906,20 +1954,25 @@ fn wide(jobs: Vec<Job>) {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
+        let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match item {
+            Some(item) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                (item.job)();
+                item.done.finish_one();
             }
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let wait_began = std::time::Instant::now();
+    spin(|| done.left.load(Ordering::Acquire) == 0);
+    if done.left.load(Ordering::Acquire) > 0 {
+        let mut guard = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while done.left.load(Ordering::Acquire) > 0 {
+            guard = done.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
+    WIDE_TELEMETRY[3].fetch_add(wait_began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1986,16 +2039,21 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    // Stage 05: claim small contiguous chunks to cut atomic cache-line bouncing on large batches.
+    let stride = (n / (threads * 8)).clamp(1, 16);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let start = next.fetch_add(stride, Ordering::Relaxed);
+                    if start >= n {
                         break;
                     }
-                    work(i);
+                    let end = (start + stride).min(n);
+                    for i in start..end {
+                        work(i);
+                    }
                 }
             }) as Job
         })

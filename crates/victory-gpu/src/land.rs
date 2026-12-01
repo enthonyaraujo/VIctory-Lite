@@ -29,8 +29,28 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+
+/// Parallelism telemetry for `land` pools:
+/// `[0]` work microseconds across helpers, `[1]` caller wait/dispatch microseconds,
+/// `[2..6]` active thread counts for `[land, under, records, views]`.
+static POOL_TELEMETRY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Returns `(work_us, wait_us, [land_threads, under_threads, records_threads, views_threads])`,
+/// resetting the cumulative timing counters.
+pub(crate) fn pool_metrics() -> (u64, u64, [u64; 4]) {
+    (
+        POOL_TELEMETRY[0].swap(0, Ordering::Relaxed),
+        POOL_TELEMETRY[1].swap(0, Ordering::Relaxed),
+        [
+            POOL_TELEMETRY[2].load(Ordering::Relaxed),
+            POOL_TELEMETRY[3].load(Ordering::Relaxed),
+            POOL_TELEMETRY[4].load(Ordering::Relaxed),
+            POOL_TELEMETRY[5].load(Ordering::Relaxed),
+        ],
+    )
+}
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
 pub(crate) const BLOCK: usize = 64 << 10;
@@ -52,7 +72,15 @@ fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked
+            .unwrap_or_else(|| {
+                if crate::cores::auto_sizing_enabled() {
+                    crate::cores::recommended_workers(crate::cores::PoolKind::Land, crate::cores::topology())
+                } else {
+                    std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)
+                }
+            })
+            .clamp(1, 16)
     })
 }
 
@@ -196,30 +224,43 @@ pub(crate) fn log(frames: f64) {
 }
 
 /// Threads kept for landing, and the work they are at.
+///
+/// Stage 05 optimization: work items are claimed lock-free via `next: AtomicUsize`
+/// and helper completion is tracked via `active: AtomicUsize` with a batch
+/// `generation` counter, reducing mutex acquisitions from `2*N + 2` to `2` per batch.
 struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
     /// One batch at a time.
     turn: Mutex<()>,
+    /// Next work item index to claim lock-free within the current batch.
+    next: AtomicUsize,
+    /// Total items in the current batch.
+    count: AtomicUsize,
+    /// Helpers currently executing the current batch.
+    active: AtomicUsize,
+    /// Set if any helper panicked during the current batch.
+    panicked: AtomicBool,
     threads: usize,
 }
 
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
-    next: usize,
-    count: usize,
-    /// Helpers inside a call.
-    running: usize,
-    panicked: bool,
+    /// Monotonic batch generation; helpers wake when `generation != seen_gen`.
+    generation: u64,
+    /// Maximum number of helpers allowed to join this batch.
+    helper_limit: usize,
+    /// Helpers that have already joined this batch.
+    joined: usize,
 }
 
 #[derive(Clone, Copy)]
 struct Work(*const (dyn Fn(usize) + Sync));
 
 // SAFETY: the closure may be called from any thread (`Sync`), and
-// `Pool::each` keeps it alive until no helper is inside a call.
+// `Pool::each` keeps it alive until no helper is inside a call (`active == 0`).
 unsafe impl Send for Work {}
 
 impl Pool {
@@ -229,10 +270,14 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, generation: 0, helper_limit: 0, joined: 0 }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
+            next: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
             threads,
         }));
         for i in 1..threads {
@@ -252,25 +297,50 @@ impl Pool {
     fn help(&self) {
         // (The thread that calls `each` waits for this one's share.)
         let mut priority = crate::cores::Priority::new();
+        let mut seen_gen = 0u64;
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let work = loop {
+                if let Some(work) = state.work
+                    && state.generation != seen_gen
+                    && state.joined < state.helper_limit
+                {
+                    seen_gen = state.generation;
+                    state.joined += 1;
+                    self.active.fetch_add(1, Ordering::AcqRel);
+                    break work;
+                }
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
-                continue;
             };
-            state.running += 1;
             drop(state);
+
+            let began = std::time::Instant::now();
             let working = crate::timeline::span("a landing's job");
-            // SAFETY: counted in `running`, so `each` has not returned.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+            let count = self.count.load(Ordering::Acquire);
+            let mut failed = false;
+            loop {
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                // SAFETY: counted in `active`, so `each` has not returned and `work.0` is live.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) })).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
             working.end();
+            POOL_TELEMETRY[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if failed {
+                self.panicked.store(true, Ordering::Release);
+            }
             priority.keep();
-            state = self.state();
-            state.running -= 1;
-            state.panicked |= ran.is_err();
-            if state.running == 0 {
+
+            if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = self.state();
                 self.idle.notify_all();
             }
+            state = self.state();
         }
     }
 
@@ -284,30 +354,47 @@ impl Pool {
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
-        // it does not before no helper is inside `f` and none can enter.
+        // it does not before `active == 0` and `state.work = None`.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
-        drop(state);
-        if count > self.threads {
+        let helpers_needed = (count - 1).min(self.threads - 1);
+        self.next.store(0, Ordering::Relaxed);
+        self.count.store(count, Ordering::Release);
+        self.panicked.store(false, Ordering::Relaxed);
+        {
+            let mut state = self.state();
+            state.work = Some(work);
+            state.generation = state.generation.wrapping_add(1);
+            state.helper_limit = helpers_needed;
+            state.joined = 0;
+        }
+        if helpers_needed >= self.threads - 1 {
             self.more.notify_all();
         } else {
-            (1..count).for_each(|_| self.more.notify_one());
+            (0..helpers_needed).for_each(|_| self.more.notify_one());
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
                 f(i);
             }
         }));
-        let mut state = self.state();
-        // (After a panic here: nothing more is begun.)
-        state.work = None;
-        while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        let wait_began = std::time::Instant::now();
+        {
+            let mut state = self.state();
+            // After caller finishes (or panics), prevent any further helpers from joining or claiming items.
+            state.work = None;
+            if ran.is_err() {
+                self.next.store(count, Ordering::Relaxed);
+            }
+            while self.active.load(Ordering::Acquire) > 0 {
+                state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
         }
-        let panicked = state.panicked;
-        drop(state);
+        POOL_TELEMETRY[1].fetch_add(wait_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let panicked = self.panicked.load(Ordering::Acquire);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }
@@ -315,29 +402,35 @@ impl Pool {
     }
 }
 
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
-    let work = state.work?;
-    if state.next >= state.count {
-        return None;
-    }
-    state.next += 1;
-    Some((work, state.next - 1))
-}
-
 /// [`Pool::each`] on the threads kept for landing.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
+    POOL.get_or_init(|| {
+        let n = threads();
+        POOL_TELEMETRY[2].store(n as u64, Ordering::Relaxed);
+        Pool::new("victory-land", n)
+    })
+    .each(count, f);
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+/// (`VICTORY_UNDER_THREADS`, 6 with this one; auto-sized under `VICTORY_SCHEDULING_POLICY=auto`).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
+        let threads = std::env::var("VICTORY_UNDER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                if crate::cores::auto_sizing_enabled() {
+                    crate::cores::recommended_workers(crate::cores::PoolKind::Under, crate::cores::topology())
+                } else {
+                    6usize
+                }
+            })
+            .clamp(1, 16);
+        POOL_TELEMETRY[3].store(threads as u64, Ordering::Relaxed);
+        Pool::new("victory-under", threads)
     })
     .each(count, f);
 }
@@ -351,8 +444,26 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+            let threads = std::env::var("VICTORY_VIEW_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| {
+                    if crate::cores::auto_sizing_enabled() {
+                        let kind = if records {
+                            crate::cores::PoolKind::Records
+                        } else {
+                            crate::cores::PoolKind::Views
+                        };
+                        crate::cores::recommended_workers(kind, crate::cores::topology())
+                    } else if records {
+                        6usize
+                    } else {
+                        4usize
+                    }
+                })
+                .clamp(1, 16);
+            POOL_TELEMETRY[if records { 4 } else { 5 }].store(threads as u64, Ordering::Relaxed);
+            Pool::new(if records { "victory-records" } else { "victory-views" }, threads)
         })
         .each(count, f);
 }

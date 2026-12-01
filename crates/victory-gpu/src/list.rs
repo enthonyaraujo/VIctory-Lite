@@ -1802,7 +1802,7 @@ mod state {
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
     /// `count` items at `items`, or none.
-    fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
+    pub(super) fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
         if items.is_null() || count == 0 {
             return &[];
         }
@@ -1909,16 +1909,26 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let mut stack = [0u64; 8];
+        let slice: &[u64] = if handles.is_null() || count == 0 {
+            &[]
+        } else if one_range != 0 {
+            let n = (count as usize).min(8);
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            for (i, slot) in stack.iter_mut().take(n).enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &stack[..n]
         } else {
-            items(handles, count).to_vec()
+            let n = (count as usize).min(8);
+            let src = items(handles, n as u32);
+            stack[..src.len()].copy_from_slice(src);
+            &stack[..src.len()]
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, slice, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
