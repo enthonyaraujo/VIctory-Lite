@@ -3707,7 +3707,9 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
-                if crate::residency::adaptive() && !crate::residency::upload_refused() {
+                if (crate::residency::adaptive() || crate::residency::staging_growth_blocked())
+                    && !crate::residency::upload_refused()
+                {
                     tells.tell(index, write, Told::StagingDeferred);
                     continue;
                 }

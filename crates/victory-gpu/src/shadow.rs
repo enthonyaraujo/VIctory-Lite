@@ -1379,6 +1379,11 @@ mod relay_tests {
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+pub(crate) fn idle_snapshot_capacity() -> Option<u64> {
+    let pool = POOL.try_lock().ok()?;
+    Some(pool.iter().map(|v| v.capacity() as u64).sum())
+}
+
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were

@@ -285,6 +285,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     let ticket = MAPPED_NEED.fetch_add(1, Ordering::AcqRel) + 1;
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    MAPPED_LOCK_LATENCY.record(started.elapsed().as_micros() as u64);
     if MAPPED_DONE.load(Ordering::Acquire) >= ticket {
         STAGE05_SYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -294,6 +295,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     // `ExecuteCommandLists`, so this fence guarantees their mappings too.
     let batch_end = MAPPED_NEED.load(Ordering::Acquire).max(ticket);
     // SAFETY: plain object creation; the objects the list names are kept.
+    let mapping = std::time::Instant::now();
     unsafe {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
@@ -340,11 +342,14 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
+        let wait = std::time::Instant::now();
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
+            MAPPED_FENCE_LATENCY.record(wait.elapsed().as_micros() as u64);
         }
     }
+    MAPPED_QUEUE_LATENCY.record(mapping.elapsed().as_micros() as u64);
     MAPPED_DONE.store(batch_end, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -363,17 +368,27 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+use crate::residency::StallHistogram;
+static MAPPED_LOCK_LATENCY: StallHistogram = StallHistogram::new();
+static MAPPED_QUEUE_LATENCY: StallHistogram = StallHistogram::new();
+static MAPPED_FENCE_LATENCY: StallHistogram = StallHistogram::new();
+static RESIDENT_LATENCY: StallHistogram = StallHistogram::new();
+static RESIDENT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
-    let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
+    let started = std::time::Instant::now();
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    RESIDENT_LATENCY.record(us);
+    if made.is_err() {
+        RESIDENT_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -563,6 +578,17 @@ fn bury(finished: u64) {
         retired.drain(..n).collect()
     };
     drop(done);
+}
+
+/// Bounded census because many descriptor references can be retired together.
+/// Report the inspected size so the last two counts can be interpreted.
+fn retired_inventory() -> Option<[usize; 4]> {
+    const MAX_SCAN: usize = 4096;
+    let (_, finished) = submissions();
+    let retired = RETIRED.try_lock().ok()?;
+    let inspected = retired.len().min(MAX_SCAN);
+    let protected = retired.iter().take(inspected).filter(|(at, _)| *at > finished).count();
+    Some([retired.len(), inspected, protected, inspected - protected])
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -10801,7 +10827,9 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                let vram = host().and_then(|h| h.video_memory());
+                let (vram, local_budget_dxgi) = host()
+                    .and_then(Host::video_memory_sample)
+                    .map_or((None, None), |(sample, budget)| (Some(sample), Some(budget)));
                 if let Some([budget, used, blocks, buffers, targets, line]) =
                     crate::resource::room_terms(vram)
                 {
@@ -10814,8 +10842,8 @@ impl Meter {
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
                 }
+                let (ws, private) = panel::process_memory();
                 if let Some(mem) = crate::residency::host_memory_snapshot() {
-                    let (ws, private) = panel::process_memory();
                     let [_, _, shared_budget, shared_used] = vram.unwrap_or_default();
                     tracing::info!(
                         "host memory: physical free {}/{} MiB (load {}%), commit free {}/{} MiB, process working_set={} MiB \
@@ -10841,7 +10869,8 @@ impl Meter {
                         [&MADE[0], &UPLOAD_FAILURES, &UPLOAD_CREATED].map(|c| c.load(Ordering::Relaxed)),
                     );
                 }
-                if let Some((tex, stg)) = crate::pool::summaries()
+                let pools = crate::pool::summaries();
+                if let Some((tex, stg)) = pools
                     && (tex.blocks > 0 || stg.blocks > 0)
                 {
                     tracing::info!(
@@ -10863,6 +10892,43 @@ impl Meter {
                         stg.resting >> 20,
                     );
                 }
+                let (pressure, transitions, blocked) = crate::residency::profile_metrics();
+                let (ahead_idle, ahead_released) = crate::ahead::inventory();
+                let (local_budget, local_usage, nonlocal_budget, nonlocal_usage) =
+                    vram.map_or((None, None, None, None), |[lb, lu, nb, nu]| (Some(lb), Some(lu), Some(nb), Some(nu)));
+                tracing::info!(
+                    experimental = crate::residency::experimental(),
+                    uma = host_made().map(Host::unified_memory),
+                    local_budget_dxgi_bytes = local_budget_dxgi,
+                    local_budget_effective_bytes = ?local_budget,
+                    local_usage_bytes = ?local_usage,
+                    nonlocal_budget_bytes = ?nonlocal_budget,
+                    nonlocal_usage_bytes = ?nonlocal_usage,
+                    host_system_bytes = ?crate::residency::system_memory(),
+                    working_set_bytes = ws,
+                    private_bytes = private,
+                    pressure_mask = pressure,
+                    transitions_total = transitions,
+                    staging_budget_deferrals = blocked,
+                    never_used_ahead_bytes = ?ahead_idle,
+                    ahead_released_bytes_total = ?ahead_released,
+                    idle_snapshot_capacity_bytes = ?crate::shadow::idle_snapshot_capacity(),
+                    retired_total_scanned_protected_lag = ?retired_inventory(),
+                    scratch_idle_bytes = ALIVE[4].load(Ordering::Relaxed),
+                    texture_empty_blocks = pools.map(|(tex, _)| tex.empty),
+                    staging_empty_blocks = pools.map(|(_, stg)| stg.empty),
+                    staging_free_ranges = pools.map(|(_, stg)| stg.ranges),
+                    staging_largest_free_bytes = pools.map(|(_, stg)| stg.largest),
+                    released_texture_blocks_total = pools.map(|(tex, _)| tex.released_blocks),
+                    released_staging_blocks_total = pools.map(|(_, stg)| stg.released_blocks),
+                    make_resident_us = ?RESIDENT_LATENCY.take(),
+                    make_resident_sum_us_total = RESIDENT[1].load(Ordering::Relaxed),
+                    make_resident_failed = RESIDENT_FAILURES.swap(0, Ordering::Relaxed),
+                    mapped_lock_us = ?MAPPED_LOCK_LATENCY.take(),
+                    mapped_queue_us = ?MAPPED_QUEUE_LATENCY.take(),
+                    mapped_fence_us = ?MAPPED_FENCE_LATENCY.take(),
+                    "residency telemetry (5s)"
+                );
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
@@ -11897,6 +11963,10 @@ impl Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        self.video_memory_sample().map(|(sample, _)| sample)
+    }
+
+    fn video_memory_sample(&self) -> Option<([u64; 4], u64)> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -11931,7 +12001,7 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some(([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage], own.Budget))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -12050,6 +12120,22 @@ impl Host {
         }
         made.inspect_err(|e| tracing::warn!(error = %e, size, "no shared buffer"))?;
         Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+    }
+
+    pub(crate) fn unified_memory(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            // SAFETY: writes the node 0 architecture into the sized structure.
+            let result = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut architecture).cast(),
+                    size_of_val(&architecture) as u32,
+                )
+            };
+            result.is_ok() && architecture.UMA.as_bool()
+        })
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU

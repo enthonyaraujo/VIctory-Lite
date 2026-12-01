@@ -1,5 +1,6 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -125,6 +126,148 @@ pub(crate) fn adaptive() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_MEMORY").is_some_and(|v| v == "1"))
 }
 
+pub(crate) fn experimental() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+}
+
+/// Bit 0 is local pressure, bit 1 is pressure on GPU-accessible host memory.
+/// A single atomic publishes both decisions to the background worker.
+static SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static STAGING_LIMIT: AtomicU64 = AtomicU64::new(2);
+static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BUDGET_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Band {
+    pressured: bool,
+    recovery: u8,
+}
+
+impl Band {
+    fn update(&mut self, high: bool, low: bool) -> bool {
+        if high {
+            *self = Self { pressured: true, recovery: 0 };
+        } else if self.pressured {
+            self.recovery = if low { self.recovery + 1 } else { 0 };
+            if self.recovery == 3 {
+                *self = Self::default();
+            }
+        }
+        self.pressured
+    }
+}
+
+/// A zero budget has no usable ratio (e.g. non-local on UMA).
+fn crosses(segment: [u64; 2], percent: u64) -> Option<bool> {
+    let [budget, usage] = segment;
+    (budget > 0).then(|| u128::from(usage) * 100 >= u128::from(budget) * u128::from(percent))
+}
+
+#[derive(Default)]
+pub(super) struct Profile {
+    local: Band,
+    upload: Band,
+}
+
+impl Profile {
+    pub(super) fn update(&mut self, physical: u64, commit: u64, video: Option<[u64; 4]>, uma: bool) -> u64 {
+        let local = video.map(|[budget, usage, ..]| [budget, usage]);
+        let upload = if uma { local } else { video.map(|[_, _, budget, usage]| [budget, usage]) };
+        let local = self.local.update(
+            local.and_then(|s| crosses(s, 90)).unwrap_or(false),
+            local.and_then(|s| crosses(s, 83)) == Some(false),
+        );
+        let upload = self.upload.update(
+            physical <= 2 * GIB || commit <= 3 * GIB || upload.and_then(|s| crosses(s, 90)) == Some(true),
+            physical >= 4 * GIB && commit >= 5 * GIB && upload.and_then(|s| crosses(s, 82)) != Some(true),
+        );
+        u64::from(local) | (u64::from(upload) << 1)
+    }
+}
+
+pub(super) fn staging_spares(physical_total: u64, upload_budget: u64) -> u64 {
+    // This limits only empty 64 MiB blocks. In-use and quarantined ranges
+    // retain their existing lifetime. Unknown GPU budgets use the RAM cap.
+    let ram = (physical_total.div_ceil(GIB) / 8).clamp(1, 8);
+    let video = if upload_budget == 0 { 8 } else { (upload_budget / (2 * GIB)).clamp(1, 8) };
+    ram.min(video)
+}
+
+fn refresh_profile(status: MEMORYSTATUSEX, video: Option<[u64; 4]>, uma: bool) {
+    static PROFILE: Mutex<Profile> = Mutex::new(Profile { local: Band { pressured: false, recovery: 0 }, upload: Band { pressured: false, recovery: 0 } });
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let next = profile.update(status.ullAvailPhys, status.ullAvailPageFile, video, uma);
+    let previous = SEGMENTS.swap(next, Ordering::Relaxed);
+    if previous != next {
+        TRANSITIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some([local, _, nonlocal, _]) = video {
+        STAGING_LIMIT.store(staging_spares(status.ullTotalPhys, if uma { local } else { nonlocal }), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn segment_pressure() -> u64 {
+    SEGMENTS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn profile_metrics() -> (u64, u64, u64) {
+    (segment_pressure(), TRANSITIONS.load(Ordering::Relaxed), BUDGET_DEFERRALS.swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn staging_growth_blocked() -> bool {
+    segment_pressure() & 2 != 0
+}
+
+pub(crate) fn experimental_staging_spares() -> usize {
+    if segment_pressure() & 2 != 0 { 1 } else { STAGING_LIMIT.load(Ordering::Relaxed) as usize }
+}
+
+pub(crate) struct StallHistogram {
+    buckets: [AtomicU64; 32],
+}
+
+impl StallHistogram {
+    pub(crate) const fn new() -> Self {
+        Self { buckets: [const { AtomicU64::new(0) }; 32] }
+    }
+
+    pub(crate) fn record(&self, us: u64) {
+        let bucket = us.checked_ilog2().unwrap_or(0).min(31);
+        self.buckets[bucket as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count and P50/P95/P99, in microseconds (inclusive bucket upper bounds).
+    pub(crate) fn take(&self) -> [u64; 4] {
+        let buckets = self.buckets.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
+        let count = buckets.iter().sum::<u64>();
+        let percentile = |p: u64| {
+            let rank = (count * p).div_ceil(100);
+            let mut seen = 0;
+            buckets.iter().position(|n| {
+                seen += n;
+                seen >= rank
+            }).map_or(0, |i| (1u64 << (i + 1)) - 1)
+        };
+        if count == 0 { [0; 4] } else { [count, percentile(50), percentile(95), percentile(99)] }
+    }
+}
+
+/// System-wide commit and physical memory from the same Windows snapshot.
+pub(crate) fn system_memory() -> Option<([u64; 2], [u64; 2])> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION::default();
+    // SAFETY: supplies an output structure of the documented size.
+    if unsafe { K32GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) } == 0 {
+        return None;
+    }
+    let bytes = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64);
+    Some((
+        [bytes(info.PhysicalAvailable), bytes(info.PhysicalTotal)],
+        [bytes(info.CommitLimit.saturating_sub(info.CommitTotal)), bytes(info.CommitLimit)],
+    ))
+}
+
 // Sampled by the submission sweep. Sizes idle storage, new scratch chunks
 // and speculative pool growth; required allocations can use every level.
 static IDLE_PRESSURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -171,6 +314,10 @@ pub(crate) fn refresh(video: Option<[u64; 4]>) {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    if experimental() {
+        let uma = crate::host::host_made().is_some_and(crate::host::Host::unified_memory);
+        refresh_profile(status, video, uma);
+    }
     if adaptive() {
         let previous = IDLE_PRESSURE.load(Ordering::Relaxed);
         let next = idle_pressure(previous, physical, commit, video);
@@ -256,6 +403,41 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage06_budget_profiles_use_effective_budgets_and_consecutive_recovery_samples() {
+        for ram in [16, 24, 32, 64] {
+            assert_eq!(staging_spares(ram * GIB, 2 * GIB), 1);
+            assert_eq!(staging_spares(ram * GIB, 32 * GIB), ram / 8);
+            for vram in [4, 6, 8, 12] {
+                let mut profile = Profile::default();
+                let budget = vram * GIB * 3 / 4;
+                let sample = |used, shared| Some([budget, used, 8 * GIB, shared]);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget / 2, 4 * GIB), false), 0);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget, 4 * GIB), false), 1);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget, 8 * GIB), false), 3);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget, 4 * GIB), false), 3);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget / 2, 4 * GIB), false), 3);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget / 2, 4 * GIB), false), 1);
+                assert_eq!(profile.update(6 * GIB, 8 * GIB, sample(budget / 2, 4 * GIB), false), 0);
+            }
+        }
+        let mut profile = Profile::default();
+        assert_eq!(profile.update(8 * GIB, 8 * GIB, Some([GIB, GIB, 0, 0]), true), 3);
+        assert_eq!(profile.update(8 * GIB, 8 * GIB, None, true), 3);
+        assert_eq!(profile.update(8 * GIB, 8 * GIB, Some([GIB, GIB, 0, 0]), false), 3);
+        assert_eq!(profile.update(8 * GIB, 8 * GIB, Some([GIB, GIB, 0, 0]), false), 1);
+    }
+
+    #[test]
+    fn stage06_histogram_reports_window_counts_and_percentile_bounds() {
+        let hist = StallHistogram::new();
+        for us in 1..=100 {
+            hist.record(us);
+        }
+        assert_eq!(hist.take(), [100, 63, 127, 127]);
+        assert_eq!(hist.take(), [0; 4]);
+    }
 
     #[test]
     fn falling_budget_and_host_headroom_have_separate_recovery_margins() {

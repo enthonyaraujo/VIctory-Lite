@@ -15,7 +15,7 @@
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -43,6 +43,31 @@ static CARD: Mutex<Vec<Card>> = Mutex::new(Vec::new());
 static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn release_idle<T>(store: &Mutex<Vec<T>>, keep: usize, released: &AtomicU64) {
+    let gone = {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let from = keep.max(store.len().saturating_sub(128));
+        if from >= store.len() {
+            return;
+        }
+        store.split_off(from)
+    };
+    let bytes = gone.len() as u64 * SIZE;
+    drop(gone);
+    released.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn inventory() -> ([Option<u64>; 2], [u64; 2]) {
+    (
+        [
+            SHARED.try_lock().ok().map(|v| v.len() as u64 * SIZE),
+            CARD.try_lock().ok().map(|v| v.len() as u64 * SIZE),
+        ],
+        RELEASED.each_ref().map(|n| n.load(Ordering::Relaxed)),
+    )
+}
 
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -125,14 +150,27 @@ fn fill() {
     let mut want = first();
     let mut said = false;
     loop {
+        let segments = crate::residency::segment_pressure();
+        let host_limited = segments & 2 != 0;
+        let card_limited = segments & 1 != 0 || (host_limited && host.unified_memory());
+        // Only buffers never handed out are in these stores. Keep a runway
+        // for required work and release in batches on this background thread.
+        const RUNWAY: usize = 256;
+        if host_limited {
+            release_idle(&SHARED, RUNWAY, &RELEASED[0]);
+        }
+        if card_limited {
+            release_idle(&CARD, RUNWAY, &RELEASED[1]);
+        }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         // Similarly, avoid pre-allocating L0 shared buffers when host RAM/commit is pressured.
-        let shared_room = !crate::residency::pressured() && !crate::residency::critical_commit();
+        let shared_room = !host_limited && !crate::residency::pressured() && !crate::residency::critical_commit();
         let card_room = card_wanted
+            && !card_limited
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         let (more_shared, more_card) = (shared < want && shared_room, card < want && card_room);
         if !more_shared && !more_card {

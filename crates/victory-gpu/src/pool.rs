@@ -44,25 +44,29 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = if crate::residency::segment_pressure() & 1 != 0 {
+        1
+    } else {
+        spares(memory, crate::host::keep_freed() && !pressure)
+    };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
-    }
+    let textures = TEXTURES.try_lock().ok().map(|mut pool| pool.collect_idle(tick, limit, true));
+    drop(textures);
     let staging_limit = if crate::residency::critical_commit() {
         0
     } else if pressure || crate::residency::idle_pressure_level() >= 2 {
         1
+    } else if crate::residency::experimental() {
+        limit.min(crate::residency::experimental_staging_spares())
     } else {
         limit
     };
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
-    }
+    let staging = STAGING.try_lock().ok().map(|mut pool| pool.collect_idle(tick, staging_limit, true));
+    drop(staging);
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
@@ -217,6 +221,8 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    released_blocks: u64,
+    pack: bool,
 }
 
 impl<B: Clone> Pool<B> {
@@ -229,6 +235,8 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            released_blocks: 0,
+            pack: false,
         }
     }
 
@@ -236,12 +244,12 @@ impl<B: Clone> Pool<B> {
     /// part was ever used before; `make` makes a block when none has room.
     #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_staging(len, align, now, SPARE, false, make).ok().flatten()
+        self.take_staging(len, align, now, SPARE, false, Some(make)).ok().flatten()
     }
 
     fn admit_staging(
         &mut self, key: (usize, u64), bytes: u64, now: u64, spare: usize,
-        pressured_prefetch: bool, make: impl FnMut() -> Option<B>,
+        pressured_prefetch: bool, make: Option<impl FnMut() -> Option<B>>,
     ) -> Result<Option<(Piece, B, bool)>, ()> {
         // A superseded generation, changed footprint, or abandoned prefetch
         // loses its claim. A live retry renews its lease without jumping ahead.
@@ -296,7 +304,7 @@ impl<B: Clone> Pool<B> {
         now: u64,
         spare: usize,
         speculative_pressure: bool,
-        make: impl FnMut() -> Option<B>,
+        make: Option<impl FnMut() -> Option<B>>,
     ) -> Result<Option<(Piece, B, bool)>, ()> {
         if speculative_pressure && self.resting_bytes >= BLOCK {
             // Update the backlog before gating growth, even for requests too
@@ -304,7 +312,7 @@ impl<B: Clone> Pool<B> {
             self.reclaim(now, spare.max(1), false);
         }
         let defer = speculative_pressure && self.resting_bytes >= BLOCK;
-        let found = self.take_ripe(len, align, now, Ripe::ALL, spare, (!defer).then_some(make));
+        let found = self.take_ripe(len, align, now, Ripe::ALL, spare, make.filter(|_| !defer));
         if found.is_none() && defer {
             Err(())
         } else {
@@ -332,14 +340,23 @@ impl<B: Clone> Pool<B> {
         // when the next idle sweep must release every empty block.
         self.reclaim(now, spare.max(1), false);
         let mut found = None;
+        let mut empty = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
             {
-                found = Some((i, start));
-                break;
+                // Leave an empty upload block reclaimable if an occupied
+                // block already has a compatible range. Never move live data.
+                if self.pack && block.free.whole(BLOCK) {
+                    empty.get_or_insert(i);
+                } else if let Some(start) = block.free.take(len, align) {
+                    found = Some((i, start));
+                    break;
+                }
             }
+        }
+        if found.is_none() && let Some(i) = empty {
+            found = self.blocks[i].as_mut()?.free.take(len, align).map(|start| (i, start));
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -415,6 +432,10 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        drop(self.collect_idle(now, limit, sweep));
+    }
+
+    fn collect_idle(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<Block<B>> {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -429,17 +450,20 @@ impl<B: Clone> Pool<B> {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
+        let mut released = Vec::new();
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        released.extend(block.take());
                     }
                 }
             }
         }
+        self.released_blocks += released.len() as u64;
+        released
     }
 
     fn blocks(&self) -> usize {
@@ -521,6 +545,7 @@ pub(crate) struct PoolSummary {
     pub(crate) largest: u64,
     pub(crate) wide: u64,
     pub(crate) empty: u64,
+    pub(crate) released_blocks: u64,
 }
 
 impl PoolSummary {
@@ -537,6 +562,7 @@ impl PoolSummary {
             largest: c.largest,
             wide: c.wide,
             empty: c.empty,
+            released_blocks: 0,
         }
     }
 }
@@ -546,8 +572,14 @@ pub(crate) fn summaries() -> Option<(PoolSummary, PoolSummary)> {
     if !on() {
         return None;
     }
-    let tex = PoolSummary::from_census(lock(&TEXTURES).census(), Some(HELD.load(Ordering::Relaxed)));
-    let stg = PoolSummary::from_census(lock(&STAGING).census(), None);
+    let tex = {
+        let pool = lock(&TEXTURES);
+        PoolSummary { released_blocks: pool.released_blocks, ..PoolSummary::from_census(pool.census(), Some(HELD.load(Ordering::Relaxed))) }
+    };
+    let stg = {
+        let pool = lock(&STAGING);
+        PoolSummary { released_blocks: pool.released_blocks, ..PoolSummary::from_census(pool.census(), None) }
+    };
     Some((tex, stg))
 }
 
@@ -678,13 +710,16 @@ pub(crate) fn staging(
     host: &crate::host::Host,
     bytes: u64,
     key: (usize, u64),
+    required: bool,
 ) -> Result<Option<StagingAllocation>, ()> {
     if !on() {
         return Ok(None);
     }
     let bytes = bytes.next_multiple_of(512);
     let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-    let spare = if crate::residency::adaptive() { &STAGING_SPARES } else { &SPARES };
+    let experimental = crate::residency::experimental();
+    let spare = if crate::residency::adaptive() || experimental { &STAGING_SPARES } else { &SPARES };
+    let blocked = speculative && !required && crate::residency::staging_growth_blocked();
     let make = || {
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
@@ -693,14 +728,23 @@ pub(crate) fn staging(
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     };
-    let allocation = lock(&STAGING).admit_staging(
-        key,
-        bytes,
-        now(),
-        spare.load(Ordering::Relaxed),
-        speculative && crate::residency::idle_pressure_level() >= 2,
-        make,
-    )?;
+    let allocation = {
+        let mut pool = lock(&STAGING);
+        pool.pack = experimental;
+        pool.admit_staging(
+            key,
+            bytes,
+            now(),
+            spare.load(Ordering::Relaxed),
+            speculative && crate::residency::idle_pressure_level() >= 2,
+            (!blocked).then_some(make),
+        )
+    };
+    if blocked && !matches!(allocation, Ok(Some(_))) {
+        crate::residency::BUDGET_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+        return Err(());
+    }
+    let allocation = allocation?;
     let Some((piece, memory, again)) = allocation else { return Ok(None) };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1125,15 +1169,15 @@ mod tests {
             let now = 2 * epoch * REST;
             let old = (epoch as usize + 1, 1);
             for _ in 0..2 {
-                let p = pool.admit_staging((0, 1), BLOCK / 2, now, 1, true, || Some(1)).unwrap().unwrap().0;
+                let p = pool.admit_staging((0, 1), BLOCK / 2, now, 1, true, Some(|| Some(1))).unwrap().unwrap().0;
                 pool.give(p, now);
             }
-            assert!(pool.admit_staging(old, BLOCK / 2, now, 1, true, || Some(1)).is_err());
+            assert!(pool.admit_staging(old, BLOCK / 2, now, 1, true, Some(|| Some(1))).is_err());
             let expiry = now + REST;
             // Try two newer requests before the old one. Only one may pass.
-            let young = pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, || Some(1)).unwrap().unwrap().0;
-            assert!(pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, || Some(1)).is_err());
-            let served = pool.admit_staging(old, BLOCK / 2, expiry, 1, true, || Some(1)).unwrap().unwrap().0;
+            let young = pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, Some(|| Some(1))).unwrap().unwrap().0;
+            assert!(pool.admit_staging((0, 1), BLOCK / 2, expiry, 1, true, Some(|| Some(1))).is_err());
+            let served = pool.admit_staging(old, BLOCK / 2, expiry, 1, true, Some(|| Some(1))).unwrap().unwrap().0;
             assert_ne!(served.start, young.start);
             pool.give(young, expiry);
             pool.give(served, expiry);
@@ -1148,12 +1192,12 @@ mod tests {
         for i in [0, 2] { pool.give(pieces[i], 0); }
         pool.waiting.push_back(StagingWait { key: (1, 1), bytes: BLOCK / 2, last_try: 0 });
         pool.waiting.push_back(StagingWait { key: (2, 1), bytes: BLOCK / 4, last_try: 0 });
-        let young = pool.admit_staging((3, 1), BLOCK / 4, REST, 1, true, || None).unwrap().unwrap().0;
-        let old = pool.admit_staging((2, 1), BLOCK / 4, REST, 1, true, || None).unwrap().unwrap().0;
+        let young = pool.admit_staging((3, 1), BLOCK / 4, REST, 1, true, None::<fn() -> Option<_>>).unwrap().unwrap().0;
+        let old = pool.admit_staging((2, 1), BLOCK / 4, REST, 1, true, None::<fn() -> Option<_>>).unwrap().unwrap().0;
         assert_ne!(old.start, young.start);
         pool.give(young, REST);
         pool.give(old, REST);
-        assert!(pool.admit_staging((4, 1), BLOCK / 4, 31_000, 1, true, || None).unwrap().is_some());
+        assert!(pool.admit_staging((4, 1), BLOCK / 4, 31_000, 1, true, None::<fn() -> Option<_>>).unwrap().is_some());
         assert!(pool.waiting.is_empty());
     }
 
@@ -1165,14 +1209,14 @@ mod tests {
         for epoch in 0..=240 {
             let now = epoch * REST;
             for _ in 0..2 {
-                let (piece, _, _) = pool.take_staging(BLOCK / 2, 1, now, 1, true, || Some(1)).unwrap().unwrap();
+                let (piece, _, _) = pool.take_staging(BLOCK / 2, 1, now, 1, true, Some(|| Some(1))).unwrap().unwrap();
                 pool.give(piece, now);
             }
-            assert!(pool.take_staging(BLOCK / 2, 1, now, 1, true, || Some(1)).is_err());
+            assert!(pool.take_staging(BLOCK / 2, 1, now, 1, true, Some(|| Some(1))).is_err());
         }
         assert_eq!(pool.blocks(), 1);
         // Relaxing pressure admits the pending request even with a full quarantine.
-        assert!(pool.take_staging(BLOCK / 2, 1, 240 * REST, 1, false, || Some(1)).unwrap().is_some());
+        assert!(pool.take_staging(BLOCK / 2, 1, 240 * REST, 1, false, Some(|| Some(1))).unwrap().is_some());
     }
 
     #[test]
@@ -1186,7 +1230,7 @@ mod tests {
             pool.give(pieces[0], 0);
             pool.give(pieces[1], 0);
             let mut take = |now, speculative| {
-                pool.take_staging(BLOCK / 2, 1, now, 1, pressured && speculative, || Some(1))
+                pool.take_staging(BLOCK / 2, 1, now, 1, pressured && speculative, Some(|| Some(1)))
             };
             assert!(take(1, true).unwrap().is_some()); // free half of the second block
             assert_eq!(take(1, true).is_err(), pressured);
@@ -1202,7 +1246,7 @@ mod tests {
             let mut pool = Pool::new(8);
             let mut deferred = Vec::new();
             for i in 0..32 {
-                match pool.admit_staging((i, 1), BLOCK / 2, 0, 1, pressure, || Some(1)) {
+                match pool.admit_staging((i, 1), BLOCK / 2, 0, 1, pressure, Some(|| Some(1))) {
                     Ok(Some((p, _, _))) => pool.give(p, 0),
                     Err(()) => deferred.push(i),
                     _ => panic!("unexpected allocation miss"),
@@ -1216,7 +1260,7 @@ mod tests {
             for (i, id) in deferred.into_iter().enumerate() {
                 let now = (1 + i as u64 / 2) * REST;
                 let (p, _, _) = pool
-                    .admit_staging((id, 1), BLOCK / 2, now, 1, true, || Some(1))
+                    .admit_staging((id, 1), BLOCK / 2, now, 1, true, Some(|| Some(1)))
                     .unwrap()
                     .unwrap();
                 pool.give(p, now);
@@ -1349,12 +1393,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096, (1, 1)).unwrap().unwrap();
+            let (piece, _, at, data) = staging(host, 4096, (1, 1), false).unwrap().unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096, (1, 1)).unwrap().unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, (1, 1), false).unwrap().unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
@@ -1371,8 +1415,8 @@ mod tests {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: mapped staging slices owned exclusively by this test.
         unsafe {
-            let (p1, _, at1, d1) = staging(host, 6_000, (9001, 1)).unwrap().unwrap();
-            let (p2, _, at2, d2) = staging(host, 6_000, (9002, 1)).unwrap().unwrap();
+            let (p1, _, at1, d1) = staging(host, 6_000, (9001, 1), false).unwrap().unwrap();
+            let (p2, _, at2, d2) = staging(host, 6_000, (9002, 1), false).unwrap().unwrap();
             std::ptr::write_bytes(d1, 0xA5, 6_000u64.next_multiple_of(512) as usize);
             std::ptr::write_bytes(d2, 0x5A, 6_000u64.next_multiple_of(512) as usize);
             let _ = (at1, at2);
@@ -1381,7 +1425,7 @@ mod tests {
             lock(&STAGING).rested(u64::MAX);
             // Request a larger slice spanning both previously dirty pieces
             // (non-512-aligned requested size 10_333 -> rounded to 10_752).
-            let (p3, _, at3, d3) = staging(host, 10_333, (9003, 1)).unwrap().unwrap();
+            let (p3, _, at3, d3) = staging(host, 10_333, (9003, 1), false).unwrap().unwrap();
             assert!(at3.is_multiple_of(512));
             let rounded = 10_333u64.next_multiple_of(512) as usize;
             assert!(
@@ -1392,3 +1436,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pool/stage06_tests.rs"]
+mod stage06_tests;

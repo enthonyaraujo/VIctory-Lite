@@ -2290,7 +2290,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total, (resource as usize, copy.serial)) {
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total, (resource as usize, copy.serial), required.is_some()) {
         Err(()) => {
             crate::residency::STAGING_POSTPONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::residency::note_staging_deferred();
@@ -2299,6 +2299,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
         Ok(Some((piece, buffer, base, data))) => (Some(piece), buffer, base, data),
         Ok(None) => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
+            if speculative && required.is_none() && crate::residency::staging_growth_blocked() {
+                crate::residency::BUDGET_DEFERRALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::residency::note_staging_deferred();
+                return None;
+            }
             if speculative
                 && (!crate::residency::allow_staging_growth(false) || crate::residency::upload_refused())
             {

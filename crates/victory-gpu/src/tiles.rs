@@ -2360,7 +2360,7 @@ void look() {
             let tiled = Tiled::make(&host.device, &tex, 10).unwrap();
             let policy = if room { TileAllocPolicy::Full } else { TileAllocPolicy::ReuseExistingOnly };
             let _ = tiled.uploaded_with_policy(host.queue(), &host.device, &tex, (1 << 10) - 1, policy);
-            if let Ok(Some((_piece, buf, base, ptr))) = crate::pool::staging(host, total_s, (frame as usize + 1, 1)) {
+            if let Ok(Some((_piece, buf, base, ptr))) = crate::pool::staging(host, total_s, (frame as usize + 1, 1), false) {
                 // SAFETY: valid mapped slice.
                 unsafe { std::ptr::write_bytes(ptr, (frame & 0xff) as u8, 4096) };
                 let list = host.new_list().unwrap();
