@@ -585,7 +585,8 @@ pub(crate) fn let_go_idle() {
     });
     drop(guard);
     for s in retired {
-        crate::host::retire(s);
+        let bytes = s.bytes;
+        crate::host::retire_staging(s, bytes);
     }
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));

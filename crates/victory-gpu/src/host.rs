@@ -70,27 +70,11 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+mod retirement;
+
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-enum Retired {
-    Any(Box<dyn std::any::Any>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
-}
-// SAFETY: what is retired is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, dropped once.
-unsafe impl Send for Retired {}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -519,35 +503,17 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Keeps the object until the submissions that may reference it have finished.
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    retirement::retire(retirement::Object::Any(Box::new(object)));
 }
 
-/// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retirement::retire(retirement::Object::Resource(object));
+}
+
+pub(crate) fn retire_staging(object: std::sync::Arc<crate::texture::Staging>, bytes: u64) {
+    retirement::retire(retirement::Object::Staging(object, bytes));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -562,33 +528,6 @@ fn bury_lag() -> u64 {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
-}
-
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
-    drop(done);
-}
-
-/// Bounded census because many descriptor references can be retired together.
-/// Report the inspected size so the last two counts can be interpreted.
-fn retired_inventory() -> Option<[usize; 4]> {
-    const MAX_SCAN: usize = 4096;
-    let (_, finished) = submissions();
-    let retired = RETIRED.try_lock().ok()?;
-    let inspected = retired.len().min(MAX_SCAN);
-    let protected = retired.iter().take(inspected).filter(|(at, _)| *at > finished).count();
-    Some([retired.len(), inspected, protected, inspected - protected])
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -4167,18 +4106,11 @@ fn late_helper() {
             }
         };
         let Some(target) = target else {
-            // Stage 05: wake `victory-submit` / held queues FIRST before command allocator resets
-            // (`land()`) and retired D3D12 resource teardown (`bury()`), removing teardown latency
-            // from both `victory-relay` and `victory-submit`'s critical wakeup path.
+            // Wake held queues ahead of resetting completed allocators.
             let mut helping = crate::timeline::span("helper: looking at what queues hold");
             crate::queue::release_held(false);
             helping.next("helper: landed lists reset and given back");
             land();
-            let finished = FINISHED.load(Ordering::Acquire);
-            if finished > 0 {
-                helping.next("helper: burying retired resources");
-                bury(finished);
-            }
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -4198,10 +4130,6 @@ fn late_helper() {
         }
         crate::queue::release_held(false);
         land();
-        let finished = FINISHED.load(Ordering::Acquire);
-        if finished > 0 {
-            bury(finished);
-        }
     }
 }
 
@@ -5909,11 +5837,8 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
         }
-        // Stage 05: publish landed state and wake `victory-submit` (`LINE_LANDED`)
-        // and `victory-late-wait` (`LINE_MOVED`) BEFORE diagnostic `log_messages()`
-        // and deferred `bury()` resource teardown (which runs on `victory-late-wait`).
-        // Previously `bury()` could stall `victory-relay` for 70-245 ms before waking
-        // waiters in `relay_wait()`.
+        // Publish landed state and wake submission waiters before scheduling
+        // destruction or logging diagnostics.
         {
             let mut line = line();
             let Line {
@@ -5943,12 +5868,14 @@ impl Host {
             }
             join_ranges(written, ranges);
             *settling = false;
-            // The landed lists are reset, retired objects buried, and held queues
-            // woken by the helper thread (outside the relay critical path).
+            // Reset landed lists and wake held queues on the helper.
             *poke = true;
         }
         LINE_LANDED.notify_all();
         LINE_MOVED.notify_all();
+        if last > 0 {
+            retirement::completed(last);
+        }
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
@@ -6385,7 +6312,7 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
-                bury(last);
+                retirement::completed(last);
             }
             line().landed.extend(landed);
         }
@@ -6881,7 +6808,7 @@ impl Host {
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        retirement::completed(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -10913,7 +10840,6 @@ impl Meter {
                     never_used_ahead_bytes = ?ahead_idle,
                     ahead_released_bytes_total = ?ahead_released,
                     idle_snapshot_capacity_bytes = ?crate::shadow::idle_snapshot_capacity(),
-                    retired_total_scanned_protected_lag = ?retired_inventory(),
                     scratch_idle_bytes = ALIVE[4].load(Ordering::Relaxed),
                     texture_empty_blocks = pools.map(|(tex, _)| tex.empty),
                     staging_empty_blocks = pools.map(|(_, stg)| stg.empty),
@@ -10929,6 +10855,7 @@ impl Meter {
                     mapped_fence_us = ?MAPPED_FENCE_LATENCY.take(),
                     "residency telemetry (5s)"
                 );
+                retirement::log_inventory();
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
