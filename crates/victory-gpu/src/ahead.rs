@@ -104,6 +104,7 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
 fn fill() {
     #[cfg(windows)]
     {
+        crate::cores::keep_background_on_efficiency_cores("victory-ahead");
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
@@ -129,9 +130,11 @@ fn fill() {
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
+        // Similarly, avoid pre-allocating L0 shared buffers when host RAM/commit is pressured.
+        let shared_room = !crate::residency::pressured() && !crate::residency::critical_commit();
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let (more_shared, more_card) = (shared < want && shared_room, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;

@@ -564,10 +564,19 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .or_else(|| {
+                crate::cores::auto_sizing_enabled().then(|| {
+                    crate::cores::recommended_workers(
+                        crate::cores::PoolKind::Pipelines,
+                        crate::cores::topology(),
+                    )
+                })
+            });
         let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+            asked,
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
@@ -578,6 +587,9 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
+                    if !screens_only {
+                        crate::cores::keep_background_on_efficiency_cores("victory-pipelines");
+                    }
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
