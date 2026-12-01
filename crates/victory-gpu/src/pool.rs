@@ -424,6 +424,11 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    fn recycle_completed(&mut self, piece: Piece) {
+        // A taken slice keeps its block from being reclaimed until returned.
+        self.blocks[piece.block].as_mut().unwrap().free.give(piece.start, piece.len);
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     #[cfg(test)]
@@ -687,11 +692,36 @@ fn stats() {
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece(Option<Piece>);
+
+static STAGING_RECYCLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STAGING_POOLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn staging_recycled() -> [u64; 2] {
+    STAGING_RECYCLED.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn staging_pooled() -> [u64; 2] {
+    STAGING_POOLED.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+impl StagingPiece {
+    /// # Safety
+    /// The owner verified all GPU use of this slice completed, and has no
+    /// other recording that could reference it later.
+    pub(crate) unsafe fn recycle_completed(mut self) {
+        let piece = self.0.take().unwrap();
+        lock(&STAGING).recycle_completed(piece);
+        STAGING_RECYCLED[0].fetch_add(1, Ordering::Relaxed);
+        STAGING_RECYCLED[1].fetch_add(piece.len, Ordering::Relaxed);
+    }
+}
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        if let Some(piece) = self.0 {
+            lock(&STAGING).give(piece, now());
+        }
     }
 }
 
@@ -720,11 +750,13 @@ pub(crate) fn staging(
     let experimental = crate::residency::experimental();
     let spare = if crate::residency::adaptive() || experimental { &STAGING_SPARES } else { &SPARES };
     let blocked = speculative && !required && crate::residency::staging_growth_blocked();
+    let mut grew = false;
     let make = || {
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
+        grew = true;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     };
@@ -746,7 +778,8 @@ pub(crate) fn staging(
     }
     let allocation = allocation?;
     let Some((piece, memory, again)) = allocation else { return Ok(None) };
-    let owned = StagingPiece(piece);
+    STAGING_POOLED[usize::from(grew)].fetch_add(1, Ordering::Relaxed);
+    let owned = StagingPiece(Some(piece));
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -1043,7 +1076,8 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "no block of texture memory");
         }
         if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            && let Err(e) = crate::host::resident(device, h, crate::host::ResidentSource::TextureHeap, BLOCK)
+                .and_then(|()| crate::host::mapped(device))
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
@@ -1440,3 +1474,7 @@ mod tests {
 #[cfg(test)]
 #[path = "pool/stage06_tests.rs"]
 mod stage06_tests;
+
+#[cfg(test)]
+#[path = "pool/stage062_tests.rs"]
+mod stage062_tests;

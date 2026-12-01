@@ -358,9 +358,27 @@ static MAPPED_QUEUE_LATENCY: StallHistogram = StallHistogram::new();
 static MAPPED_FENCE_LATENCY: StallHistogram = StallHistogram::new();
 static RESIDENT_LATENCY: StallHistogram = StallHistogram::new();
 static RESIDENT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESIDENT_SOURCES: [[std::sync::atomic::AtomicU64; 2]; 5] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+static RESIDENT_UPLOAD_CREATE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResidentSource {
+    Upload,
+    Shared,
+    Card,
+    Texture,
+    TextureHeap,
+}
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
-pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+pub(crate) fn resident(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    source: ResidentSource,
+    bytes: u64,
+) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -369,6 +387,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    let sample = &RESIDENT_SOURCES[source as usize];
+    sample[0].fetch_add(1, Ordering::Relaxed);
+    sample[1].fetch_add(bytes, Ordering::Relaxed);
     RESIDENT_LATENCY.record(us);
     if made.is_err() {
         RESIDENT_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -10420,12 +10441,15 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        // UPLOAD buffers are private until creation and Map succeed. With
+        // the experimental policy D3D12 makes them resident during creation.
+        let flags = if crate::residency::experimental() { D3D12_HEAP_FLAG_NONE } else { not_resident() };
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -10433,7 +10457,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if flags == D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT {
+                        resident(&self.device, b, ResidentSource::Upload, size.max(1))?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10444,6 +10470,10 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         made?;
+        if crate::residency::experimental() {
+            RESIDENT_UPLOAD_CREATE[0].fetch_add(1, Ordering::Relaxed);
+            RESIDENT_UPLOAD_CREATE[1].fetch_add(size.max(1), Ordering::Relaxed);
+        }
         Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 }
@@ -10850,6 +10880,10 @@ impl Meter {
                     make_resident_us = ?RESIDENT_LATENCY.take(),
                     make_resident_sum_us_total = RESIDENT[1].load(Ordering::Relaxed),
                     make_resident_failed = RESIDENT_FAILURES.swap(0, Ordering::Relaxed),
+                    residency_calls_bytes = ?RESIDENT_SOURCES.each_ref().map(|source| source.each_ref().map(|n| n.swap(0, Ordering::Relaxed))),
+                    upload_created_resident_calls_bytes = ?RESIDENT_UPLOAD_CREATE.each_ref().map(|n| n.swap(0, Ordering::Relaxed)),
+                    staging_fence_recycled_calls_bytes = ?crate::pool::staging_recycled(),
+                    staging_pool_reuses_growth = ?crate::pool::staging_pooled(),
                     mapped_lock_us = ?MAPPED_LOCK_LATENCY.take(),
                     mapped_queue_us = ?MAPPED_QUEUE_LATENCY.take(),
                     mapped_fence_us = ?MAPPED_FENCE_LATENCY.take(),
@@ -12034,7 +12068,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident(&self.device, b, ResidentSource::Shared, size.max(1))?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -12134,7 +12168,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident(&self.device, b, ResidentSource::Card, size.max(1))?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -12187,7 +12221,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b, ResidentSource::Card, size.max(1)))).and_then(|()| mapped(&self.device));
         match made {
             Ok(()) => buffer,
             Err(e) => {

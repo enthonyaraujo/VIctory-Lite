@@ -41,6 +41,9 @@ pub(crate) struct Staging {
     base: u64,
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
+    /// Tracks the one fenced copy-queue use. Any graphics-list use
+    /// permanently requires ordinary quarantine for this allocation.
+    reuse: StagingReuse,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -105,6 +108,45 @@ pub(crate) struct Staging {
     /// staging memory is already zeroed). Avoids redundant `linear.fill(0)` on
     /// unheld levels of `on_demand` textures.
     written_mips: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Default)]
+struct StagingReuse(std::sync::atomic::AtomicU8);
+
+impl StagingReuse {
+    const UNKNOWN: u8 = 0;
+    const COPY_COMPLETE: u8 = 1;
+    const GRAPHICS: u8 = 2;
+
+    fn graphics(&self) {
+        self.0.store(Self::GRAPHICS, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn copy_completed(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.compare_exchange(Self::UNKNOWN, Self::COPY_COMPLETE, Relaxed, Relaxed);
+    }
+
+    fn copy_only(&mut self) -> bool {
+        *self.0.get_mut() == Self::COPY_COMPLETE
+    }
+}
+
+#[test]
+fn copy_completion_cannot_override_a_graphics_use() {
+    let mut copy_only = StagingReuse::default();
+    assert!(!copy_only.copy_only());
+    copy_only.copy_completed();
+    assert!(copy_only.copy_only());
+    copy_only.graphics();
+    assert!(!copy_only.copy_only());
+
+    let mut concurrent = StagingReuse::default();
+    std::thread::scope(|scope| {
+        scope.spawn(|| concurrent.graphics());
+        concurrent.copy_completed();
+    });
+    assert!(!concurrent.copy_only());
 }
 
 /// Stage 03D/03E transfer-redundancy telemetry (cumulative since start):
@@ -521,6 +563,15 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // Last Arc: no job, recording or CPU writer can still borrow the
+        // slice. The copy worker observed completion before marking it.
+        if self.reuse.copy_only()
+            && crate::residency::experimental()
+            && let Some(piece) = self._piece.take()
+        {
+            // SAFETY: copy-only use completed and this is the last owner.
+            unsafe { piece.recycle_completed() };
+        }
     }
 }
 
@@ -850,6 +901,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         }
         return;
     };
+    staging.reuse.graphics();
     UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
@@ -2331,6 +2383,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, requ
         buffer,
         base,
         _piece: piece,
+        reuse: StagingReuse::default(),
         #[cfg(feature = "diagnostics")]
         size: total,
         data,

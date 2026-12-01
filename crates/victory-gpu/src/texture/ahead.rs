@@ -254,7 +254,9 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+                // Execute may already have happened. Aborting keeps the
+                // jobs alive and prevents publishing a failed upload.
+                crate::host::fail(format_args!("uploads ahead did not complete: {e}"));
             }
             finish(jobs);
         }
@@ -277,6 +279,13 @@ impl Worker {
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let completed = self.fence.GetCompletedValue();
+            if completed == u64::MAX {
+                return Err(windows::core::Error::from_hresult(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED));
+            }
+            if completed < value {
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
         }
         Ok(())
     }
@@ -311,6 +320,7 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
+        job.staging.reuse.copy_completed();
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
