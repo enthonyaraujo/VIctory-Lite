@@ -596,13 +596,18 @@ mod tests {
     /// and the pointer, the scratch register and the flags come out as from the loop.
     #[test]
     fn a_clzero_loop_becomes_plain_stores() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // The stub arena is process-wide. Keep test code in rel32 range even
+        // when parallel tests change the addresses Windows assigns.
+        let arena = {
+            let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+            stubs.get_or_insert_with(|| (near(emulate as *const () as usize).expect("stub arena"), 0)).0
+        };
         // Against rdx (rm rax, reg rdx) and against rcx, the scratch register.
         for (cmp, by) in [([0x48, 0x39, 0xd0], 2), ([0x48, 0x39, 0xc8], 1), ([0x4c, 0x39, 0xc0], 8)] {
             // SAFETY: memory of our own, written and run inside it.
             unsafe {
-                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
-                assert_ne!(page, 0);
+                let page = near(arena).expect("test code within range of the stub arena");
                 // A function of (start, end): the start in rax, the end in its register, the
                 // loop at 16, and what rax became.
                 let mut head = vec![0x48, 0x89, 0xc8]; // mov rax, rcx
