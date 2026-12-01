@@ -257,6 +257,8 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
+        drop(deferred);
+        self.note_step_flag(super::FLAG_PLACED);
         self.changed_something();
         true
     }

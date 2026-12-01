@@ -588,12 +588,20 @@ pub(crate) fn let_go_idle() {
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Lock-free count of entries in [`HOST_WRITTEN`], updated exclusively under
+/// `HOST_WRITTEN`'s lock.
+static HOST_WRITTEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let set = set.get_or_insert_with(Default::default);
+        let inserted = set.insert(resource as usize);
+        if inserted {
+            HOST_WRITTEN_COUNT.store(set.len(), std::sync::atomic::Ordering::Release);
+        }
+        inserted
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -656,6 +664,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
+    if HOST_WRITTEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -670,9 +681,13 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
+    if HOST_WRITTEN_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut()
+            && set.remove(&resource)
+        {
+            HOST_WRITTEN_COUNT.store(set.len(), std::sync::atomic::Ordering::Release);
+        }
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -794,19 +809,20 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // Fast per-list check before taking the global `HOST_WRITTEN` lock:
+    // if this list already processed `(resource, first)`, `first_use` below
+    // would return early regardless.
+    let key = upload_key(resource, first);
+    if list.used(key) {
+        return;
+    }
+    if host_wrote(resource as usize) {
+        // shortcut: a texture the host copied into keeps the host's contents
+        // even if the title later writes its memory too.
         return;
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    let key = upload_key(resource, first);
     if !list.first_use(key) {
         return;
     }
@@ -1457,6 +1473,13 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+    }
+
+    /// Conservative title-memory byte range `[start, end)` read by this staging buffer.
+    pub(crate) fn title_span(&self) -> (usize, usize) {
+        let start = self.memory as usize;
+        let len = (self.layout.size as usize).max(self.read);
+        (start, start.saturating_add(len))
     }
 
     /// Detiles the texture memory into the staging buffer if it changed

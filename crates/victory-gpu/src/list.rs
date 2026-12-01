@@ -299,6 +299,9 @@ unsafe impl Send for Idle {}
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// Approximate lock-free count of entries in [`IDLE`] to avoid double-locking
+/// in [`recycle`] and skip locking when the idle pool is already full.
+static IDLE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -352,12 +355,15 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
+    let idle = if IDLE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        None
+    } else {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
+        IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Release);
         taken
     };
     match idle {
@@ -382,7 +388,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -405,8 +411,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 let gone: Vec<Idle> = idle.0.drain(..n).collect();
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Release);
                 drop(idle);
                 drop(gone);
+            } else {
+                IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -805,10 +814,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    if VALUE_WAITS_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.retain(|&(list, _)| list != this as usize);
+        VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2191,6 +2201,9 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free count of entries in [`VALUE_WAITS`], updated exclusively under
+/// `VALUE_WAITS`'s lock (remains 0 whenever `crate::queue::cuts()` is active).
+static VALUE_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -2201,6 +2214,9 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    if VALUE_WAITS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
@@ -2212,6 +2228,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         }
         false
     });
+    VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
     unmet
 }
 
@@ -2219,8 +2236,11 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
+    if VALUE_WAITS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return by;
+    }
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     waits.retain(|&(list, wait)| {
         match lists.iter().position(|&l| l as usize == list) {
             Some(i) => {
@@ -2230,6 +2250,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
             None => true,
         }
     });
+    VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
     by
 }
 
@@ -2266,10 +2287,9 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         cut(this, wait);
         return;
     }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.push((this as usize, wait));
+    VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);

@@ -159,6 +159,11 @@ pub(super) struct Lane<W: Work> {
     moved: Condvar,
 }
 
+/// Stage 04 lock-contention telemetry for `LANE.state`:
+/// `[0]` contended `LANE.state` lock acquisitions;
+/// `[1]` nanoseconds spent waiting to acquire `LANE.state`.
+pub(crate) static LANE_LOCK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 impl<W: Work> Lane<W> {
     pub(super) const fn new() -> Self {
         Lane {
@@ -178,7 +183,17 @@ impl<W: Work> Lane<W> {
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waited = Instant::now();
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                LANE_LOCK_STATS[0].fetch_add(1, Relaxed);
+                LANE_LOCK_STATS[1].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
+                guard
+            }
+        }
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
@@ -297,14 +312,21 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
+    /// Runs `entry.what.unfold()` WITHOUT holding `LANE.state`, then splices
+    /// the resulting parts back in exact `entry.number` order under a brief lock.
+    fn unfold_unlocked(&self, entry: Entry<W>, clear_running: bool) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let added_runs = parts.iter().filter(|p| p.runs()).count();
+        let mut state = self.lock();
+        if clear_running {
+            state.running = None;
+        }
+        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
         state.runs -= runs;
-        state.runs += parts.iter().filter(|p| p.runs()).count();
+        state.runs += added_runs;
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
         }
@@ -372,14 +394,9 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
-            let mut state = self.lock();
-            state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
-            drop(state);
+            // Unfold outside `LANE.state` so title submissions and worker
+            // wakeups never block on list detachment / D3D12 allocator creation.
+            self.unfold_unlocked(entry, true);
             self.moved.notify_all();
             return true;
         }
@@ -397,12 +414,11 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    self.unfold_unlocked(next, false);
                     continue;
                 }
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -1255,5 +1271,84 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// Stage 04D: unfolding a folded submission runs WITHOUT holding `LANE.state`,
+    /// preserving exact per-queue FIFO order while allowing concurrent title
+    /// producers to enqueue without blocking behind slow detachment.
+    #[test]
+    fn unfold_outside_lane_lock_preserves_order_and_reduces_contention() {
+        enum F {
+            Folded(u32, Arc<Mutex<Vec<u32>>>),
+            Part(u32, Arc<Mutex<Vec<u32>>>),
+        }
+        impl Work for F {
+            type Ask = ();
+            fn ask(&self) -> Option<()> {
+                None
+            }
+            fn met(_: &()) -> bool {
+                true
+            }
+            fn folded(&self) -> bool {
+                matches!(self, F::Folded(..))
+            }
+            fn unfold(self) -> Vec<Self> {
+                match self {
+                    F::Folded(id, log) => {
+                        // Simulate detachment/allocator work outside `LANE.state`.
+                        std::thread::sleep(Duration::from_millis(8));
+                        vec![F::Part(id * 10 + 1, log.clone()), F::Part(id * 10 + 2, log)]
+                    }
+                    other => vec![other],
+                }
+            }
+            fn runs(&self) -> bool {
+                true
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn go(self, _: bool) {
+                if let F::Part(id, log) = self {
+                    log.lock().unwrap().push(id);
+                }
+            }
+        }
+
+        let lane = Arc::new(Lane::<F>::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let worker = {
+            let lane = lane.clone();
+            std::thread::spawn(move || {
+                // Drain until all 40 parts (20 folded * 2) run.
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    lane.look(u64::MAX);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+
+        let mut push_max_us = 0u64;
+        for id in 0..10u32 {
+            let t0 = Instant::now();
+            lane.push(1, [F::Folded(id, log.clone())]);
+            push_max_us = push_max_us.max(t0.elapsed().as_micros() as u64);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Wait for all 20 parts to complete.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().len() < 20 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let got = log.lock().unwrap().clone();
+        let expected: Vec<u32> = (0..10u32).flat_map(|id| [id * 10 + 1, id * 10 + 2]).collect();
+        assert_eq!(got, expected, "unfold outside lock must preserve exact FIFO order");
+        assert!(
+            push_max_us < 6_000,
+            "producer push blocked on unfold ({push_max_us} us >= 6000 us)"
+        );
+        drop(worker);
     }
 }

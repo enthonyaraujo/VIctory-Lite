@@ -10,6 +10,11 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
+#[cfg(windows)]
+pub(crate) fn take_lane_lock_stats() -> [u64; 2] {
+    behind::LANE_LOCK_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
