@@ -250,19 +250,49 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+/// Stage 05 synchronization and sweep telemetry (5s aggregated):
+/// `[0]` `mapped()` copy-queue flushes coalesced across concurrent callers,
+/// `[1]` targeted partial `relay_wait` calls replacing full pipeline drains,
+/// `[2]` periodic `sweep()` runs,
+/// `[3]` `sweep()` runs that required a full GPU settle (`upcheck`),
+/// `[4]` total `sweep()` CPU duration in microseconds.
+static STAGE05_SYNC_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Lock-free mirror of `CardWork::ring.is_low(...)` updated under `CARD_WORK` so
+/// `submit()` can wait via targeted `relay_wait` without locking `CARD_WORK` under `LINE`.
+static CARD_RESULTS_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Generation counters for coalescing concurrent [`mapped`] copy-queue flushes.
+static MAPPED_NEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPED_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+///
+/// Stage 05: concurrent callers arriving before the copy-queue flush submits
+/// coalesce onto the same fence wait via monotonic generation tickets,
+/// eliminating serialized duplicate copy-queue round-trips while preserving
+/// exact D3D12 mapping visibility.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
+    let ticket = MAPPED_NEED.fetch_add(1, Ordering::AcqRel) + 1;
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if MAPPED_DONE.load(Ordering::Acquire) >= ticket {
+        STAGE05_SYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    // Capture the latest ticket issued prior to submitting the copy list: every
+    // caller with `ticket <= batch_end` finished creating/making resident before
+    // `ExecuteCommandLists`, so this fence guarantees their mappings too.
+    let batch_end = MAPPED_NEED.load(Ordering::Acquire).max(ticket);
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -315,6 +345,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    MAPPED_DONE.store(batch_end, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -3902,43 +3933,51 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     if let Some(met) = late_met_known(wait) {
         return met;
     }
+    if relay_exact() {
+        STAGE05_SYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
+        relay_wait(WHY_VALUE, |line| wait.met() || late_met_known_in(line, wait).is_some());
+        return wait.met() || late_met_known(wait).unwrap_or(false);
+    }
     settle_now(WHY_VALUE);
     wait.met()
 }
 
-/// [`late_met`] without a wait for the card; `None`: it has to be waited for.
-pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
+/// Evaluates [`late_met_known`] on an already-locked [`Line`].
+fn late_met_known_in(line: &Line, wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return Some(false);
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return Some(false);
+    }
+    let mut unsure = touches(&line.written, address, address + bytes);
+    // (With the relay: first the writes of flights being landed.)
+    let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Write(at, what, n) => Some((at, what, n)),
+        _ => None,
+    }));
+    for (at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some(true);
                 }
-                _ => unsure = true,
             }
-        }
-        if !unsure {
-            return Some(false);
+            _ => unsure = true,
         }
     }
+    if !unsure {
+        return Some(false);
+    }
     None
+}
+
+/// [`late_met`] without a wait for the card; `None`: it has to be waited for.
+pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
+    let line = line();
+    late_met_known_in(&line, wait)
 }
 
 /// The number of the flight in the air whose bottom-of-pipe write meets
@@ -3991,6 +4030,25 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 pub(crate) fn settle_for_fence() {
+    settle_now(WHY_FENCE);
+}
+
+/// Targeted fence settle: with [`relay`], waits only until `fence_value` reaches
+/// `target` (or the line empties) instead of draining unrelated newer flights.
+pub(crate) fn settle_for_fence_value(fence_value: &std::sync::atomic::AtomicU64, target: u64) {
+    if !late() {
+        return;
+    }
+    if relay() {
+        if fence_value.load(Ordering::Acquire) >= target {
+            return;
+        }
+        STAGE05_SYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
+        relay_wait(WHY_FENCE, |line| {
+            fence_value.load(Ordering::Acquire) >= target || (line.line.is_empty() && !line.settling)
+        });
+        return;
+    }
     settle_now(WHY_FENCE);
 }
 
@@ -4057,6 +4115,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
 /// see it.
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    let mut priority = crate::cores::Priority::new();
     let Some(host) = host() else {
         return;
     };
@@ -4066,6 +4125,7 @@ fn late_helper() {
         return;
     };
     loop {
+        priority.keep();
         let target = {
             let mut line = line();
             loop {
@@ -4081,10 +4141,18 @@ fn late_helper() {
             }
         };
         let Some(target) = target else {
-            let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
-            helping.next("helper: looking at what queues hold");
+            // Stage 05: wake `victory-submit` / held queues FIRST before command allocator resets
+            // (`land()`) and retired D3D12 resource teardown (`bury()`), removing teardown latency
+            // from both `victory-relay` and `victory-submit`'s critical wakeup path.
+            let mut helping = crate::timeline::span("helper: looking at what queues hold");
             crate::queue::release_held(false);
+            helping.next("helper: landed lists reset and given back");
+            land();
+            let finished = FINISHED.load(Ordering::Acquire);
+            if finished > 0 {
+                helping.next("helper: burying retired resources");
+                bury(finished);
+            }
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -4102,8 +4170,12 @@ fn late_helper() {
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
-        land();
         crate::queue::release_held(false);
+        land();
+        let finished = FINISHED.load(Ordering::Acquire);
+        if finished > 0 {
+            bury(finished);
+        }
     }
 }
 
@@ -4197,6 +4269,8 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    let mut priority = crate::cores::Priority::new();
+    let mut migrations = crate::cores::MigrationTracker::new(crate::cores::MIGRATE_RELAY);
     let Some(host) = host() else {
         return;
     };
@@ -4206,6 +4280,8 @@ fn relay_worker() {
     };
     let mut fetch: Option<RelayFetch> = None;
     loop {
+        priority.keep();
+        migrations.sample();
         let next = {
             let mut line = line();
             loop {
@@ -5321,6 +5397,7 @@ impl Host {
             let need_check = plan.ranges.iter().any(|r| r.compared);
             let check = if need_check { work.check.pop() } else { None };
             work.out += 1;
+            CARD_RESULTS_LOW.store(work.ring.is_low(cap), Ordering::Release);
             (need_check, check)
         };
         // Record `check` command list OUTSIDE `CARD_WORK`.
@@ -5376,12 +5453,7 @@ impl Host {
     /// With [`relay`]: whether the compare's ring buffer has over half its
     /// capacity live in-flight or lacks contiguous space for upcoming plans.
     fn card_results_low(&self) -> bool {
-        if !CARD_WORK_READY.load(Ordering::Acquire) {
-            return false;
-        }
-        lock_timed(&CARD_WORK, 2)
-            .as_ref()
-            .is_some_and(|work| work.ring.is_low((work.differs.2 / 4) as u32))
+        CARD_WORK_READY.load(Ordering::Acquire) && CARD_RESULTS_LOW.load(Ordering::Acquire)
     }
 
     /// The plan's submission has run and its results were read
@@ -5407,6 +5479,8 @@ impl Host {
         if !relay() || work.out == 0 {
             work.ring.reset();
         }
+        let cap = (work.differs.2 / 4) as u32;
+        CARD_RESULTS_LOW.store(work.ring.is_low(cap), Ordering::Release);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -5808,12 +5882,12 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
         }
-        stage.next("landing: the rest");
-        self.log_messages();
-        crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // Stage 05: publish landed state and wake `victory-submit` (`LINE_LANDED`)
+        // and `victory-late-wait` (`LINE_MOVED`) BEFORE diagnostic `log_messages()`
+        // and deferred `bury()` resource teardown (which runs on `victory-late-wait`).
+        // Previously `bury()` could stall `victory-relay` for 70-245 ms before waking
+        // waiters in `relay_wait()`.
         {
             let mut line = line();
             let Line {
@@ -5843,12 +5917,16 @@ impl Host {
             }
             join_ranges(written, ranges);
             *settling = false;
-            // The landed lists are reset, and what queues hold looked at,
-            // by the helper thread (they take locks a waiter may hold).
+            // The landed lists are reset, retired objects buried, and held queues
+            // woken by the helper thread (outside the relay critical path).
             *poke = true;
         }
-        LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        LINE_MOVED.notify_all();
+        stage.next("landing: the rest");
+        self.log_messages();
+        crate::land::spent(crate::land::stat::REST, telling);
+        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -6314,7 +6392,10 @@ impl Host {
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
     ) {
-        if relay_exact() && card_steps::stage() > 0 {
+        // Stage 05: `shadow.writes_pending_in` is maintained per-flight under `relay()`
+        // regardless of `VICTORY_CARD_STEPS`, so targeted partial waits apply generally.
+        if relay_exact() {
+            STAGE05_SYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
@@ -6445,27 +6526,43 @@ impl Host {
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
         stage.next("submit: the sweep");
+        // Track logical CPU migrations of the submitting thread (zero-syscall read).
+        thread_local! {
+            static SUBMIT_MIGRATIONS: std::cell::RefCell<crate::cores::MigrationTracker> =
+                const { std::cell::RefCell::new(crate::cores::MigrationTracker::new(crate::cores::MIGRATE_SUBMIT)) };
+        }
+        SUBMIT_MIGRATIONS.with(|m| m.borrow_mut().sample());
+
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // Stage 05: every action inside `sweep()` is either pure CPU/OS housekeeping,
+        // operates on already-completed+buried memory, or defers drops through `retire()`.
+        // Only diagnostic `upcheck::on()` requires an idle GPU (`at_rest`). Running
+        // `sweep()` without settling eliminates the periodic 1.5s full-pipeline stutter.
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_sweep = now_ms();
+        let last_sweep = SWEPT.load(Ordering::Relaxed);
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
+            if now_sweep >= last_sweep + 1000 {
+                let sweep_began = std::time::Instant::now();
+                sweep();
+                STAGE05_SYNC_STATS[2].fetch_add(1, Ordering::Relaxed);
+                STAGE05_SYNC_STATS[4].fetch_add(sweep_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                SWEPT.store(now_sweep, Ordering::Relaxed);
+            }
+        } else if late_free_present() && now_sweep > last_sweep + 1000 {
             if upcheck::on() {
+                self.settle(&mut submitted, WHY_SYNC);
+                STAGE05_SYNC_STATS[3].fetch_add(1, Ordering::Relaxed);
                 upcheck::at_rest(self);
             }
+            let sweep_began = std::time::Instant::now();
             sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
+            STAGE05_SYNC_STATS[2].fetch_add(1, Ordering::Relaxed);
+            STAGE05_SYNC_STATS[4].fetch_add(sweep_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            SWEPT.store(now_sweep, Ordering::Relaxed);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
@@ -6578,7 +6675,12 @@ impl Host {
         let flown = late && relay();
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            if relay_exact() {
+                STAGE05_SYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
+                relay_wait(WHY_MOST, |_| !CARD_RESULTS_LOW.load(Ordering::Acquire));
+            } else {
+                self.settle(&mut submitted, WHY_MOST);
+            }
             settled += settling.elapsed();
         }
         // What shaders may write through views they pick: last, so that no
@@ -10505,6 +10607,8 @@ struct Meter {
     /// the last frame-rate line, in ms: what the average hides (stutter).
     last: std::time::Instant,
     intervals: Vec<f32>,
+    /// Frame intervals accumulated across the 5-second telemetry window (capped at 1024).
+    intervals_5s: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -10521,6 +10625,7 @@ impl Meter {
             logged: now,
             last: now,
             intervals: Vec::with_capacity(512),
+            intervals_5s: Vec::with_capacity(512),
             caption: None,
         }
     }
@@ -10542,7 +10647,11 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        let dt_ms = (now - self.last).as_secs_f32() * 1000.0;
+        self.intervals.push(dt_ms);
+        if self.intervals_5s.len() < 1024 {
+            self.intervals_5s.push(dt_ms);
+        }
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -11020,6 +11129,71 @@ impl Meter {
                         sopt[5],
                     );
                 }
+                // Stage 05E: aggregated, low-overhead 5-second parallelism, scheduling, and stutter telemetry.
+                let topo = crate::cores::topology();
+                let policy = crate::cores::scheduling_policy();
+                let (thin_w, thin_q, thin_work_us, thin_wait_us, thin_lock_ns, thin_state_saved) = crate::list::thin::metrics();
+                let (wide_w, wide_q, wide_work_us, wide_wait_us) = crate::shadow::wide_metrics();
+                let (land_work_us, land_wait_us, [land_w, under_w, records_w, views_w]) = crate::land::pool_metrics();
+                let mig = crate::cores::take_migrations();
+                let sync05 = STAGE05_SYNC_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let (fp50, fp95, fp99) = {
+                    let mut v = std::mem::take(&mut self.intervals_5s);
+                    if v.is_empty() {
+                        (0.0f32, 0.0f32, 0.0f32)
+                    } else {
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let pct = |p: usize| v[((v.len() - 1) * p) / 100];
+                        let out = (pct(50), pct(95), pct(99));
+                        v.clear();
+                        self.intervals_5s = v;
+                        out
+                    }
+                };
+                tracing::info!(
+                    "parallelism telemetry (5s): topo {} {}C/{}T ({}P+{}E {}LLC policy={}); \
+                     workers thin={} wide={} land={} under={} records={} views={}; \
+                     work/wait ms: thin {:.1}/{:.1} (state_locks_saved {}) wide {:.1}/{:.1} land {:.1}/{:.1}; \
+                     queue_max: ready={} wide={}; lock_wait ms: submit {:.2} thin {:.2}; \
+                     migrations: submit={} relay={} thin={}; \
+                     frame_ms: P50={:.1} P95={:.1} P99={:.1}; \
+                     sweeps: {} (settled {}, {:.2} ms); waits_saved: mapped_coalesced={} partial_settles={}",
+                    topo.kind_label(),
+                    topo.physical_cores,
+                    topo.logical_cores,
+                    topo.p_physical,
+                    topo.e_physical,
+                    topo.llc_groups,
+                    policy.as_str(),
+                    thin_w,
+                    wide_w,
+                    land_w,
+                    under_w,
+                    records_w,
+                    views_w,
+                    thin_work_us as f64 / 1000.0,
+                    thin_wait_us as f64 / 1000.0,
+                    thin_state_saved,
+                    wide_work_us as f64 / 1000.0,
+                    wide_wait_us as f64 / 1000.0,
+                    land_work_us as f64 / 1000.0,
+                    land_wait_us as f64 / 1000.0,
+                    thin_q,
+                    wide_q,
+                    lwait[1] as f64 / 1e6,
+                    thin_lock_ns as f64 / 1e6,
+                    mig[0],
+                    mig[1],
+                    mig[2],
+                    fp50,
+                    fp95,
+                    fp99,
+                    sync05[2],
+                    sync05[3],
+                    sync05[4] as f64 / 1000.0,
+                    sync05[0],
+                    sync05[1],
+                );
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
@@ -13129,3 +13303,7 @@ mod adaptive_memory_tests;
 #[cfg(test)]
 #[path = "host/stage04_tests.rs"]
 mod stage04_tests;
+
+#[cfg(test)]
+#[path = "host/stage05_tests.rs"]
+mod stage05_tests;
