@@ -48,6 +48,9 @@
 ### Stage 06.1 — Performance Regression and Resource Retirement (`Etapa 06.1`)
 - Correlate gameplay stalls with CPU preparation, residency and retirement. Release eligible references in bounded batches on a separate worker, retaining the existing submission watermark and safety lag. See [ETAPA-06.1-REGRESSOES.md](optimization/ETAPA-06.1-REGRESSOES.md).
 
+### Stage 06.2 — Residency Calls, Paging & Staging (`Etapa 06.2`)
+- Attribute residency calls to their allocation paths. Experiment with resident-at-creation UPLOAD buffers and early staging reuse for copies with confirmed fence completion. See [ETAPA-06.2-RESIDENCIA-PAGINACAO.md](optimization/ETAPA-06.2-RESIDENCIA-PAGINACAO.md).
+
 ### Stage 07 — Shader & Pipeline Optimization (`Etapa 07`)
 - Measure cold and warm cache costs, peak compile memory, pipeline compilation concurrency and descriptor heap scanning. Reassess hardware-aware defaults after residency and scheduling validation.
 
