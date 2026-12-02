@@ -400,6 +400,14 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+pub(super) static RELEASED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        RELEASED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1382,7 +1390,7 @@ mod tests {
             out.unwrap()
         };
 
-        let run_draw = |min: f32, max: f32| -> u8 {
+        let run_draw = |min: f32, max: f32, overlay: bool| -> [[u8; 16]; 4] {
             let mut state = crate::draw::State::default();
             let first_list = host.new_list().unwrap();
             state.set_depth_bounds(&first_list, min, max);
@@ -1418,6 +1426,13 @@ mod tests {
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.DrawInstanced(3, 1, 0, 0);
+                if overlay {
+                    // Second pass uses the same depth/colour target. Keep
+                    // the dark right half left by the rejected first pass.
+                    state.set_depth_bounds(&list, 0.4, 0.6);
+                    list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 2, ..rect }]);
+                    list.list.DrawInstanced(3, 1, 0, 0);
+                }
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1457,14 +1472,16 @@ mod tests {
             // SAFETY: `execute` waited for the GPU; readback holds 1024 bytes.
             unsafe {
                 readback.Map(0, None, Some(&mut ptr)).unwrap();
-                let pixel = *ptr.cast::<u8>();
+                let pixels = std::array::from_fn(|y| *ptr.cast::<u8>().add(y * 256).cast::<[u8; 16]>());
                 readback.Unmap(0, None);
-                pixel
+                pixels
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
-        assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        assert_eq!(run_draw(0.6, 1.0, false), [[0; 16]; 4], "depth 0.5 outside [0.6, 1.0] must be rejected");
+        assert_eq!(run_draw(0.4, 0.6, false), [[255; 16]; 4], "depth 0.5 inside [0.4, 0.6] must pass");
+        let expected = std::array::from_fn(|i| if i < 8 { 255 } else { 0 });
+        assert_eq!(run_draw(0.6, 1.0, true), [expected; 4], "two passes with a scissor");
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {

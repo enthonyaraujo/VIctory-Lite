@@ -269,6 +269,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: Default::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -381,13 +386,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) {
             continue;
         }
+        host.recycle_completed_budget();
         if IDLE_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();

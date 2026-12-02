@@ -474,6 +474,39 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) fn coalesce_builds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PSO_COALESCE").is_some_and(|v| v == "1"))
+}
+
+// A second worker checks its own typed descriptor with the library after
+// the first has stored the result. Failed builds/stores can be retried.
+// No driver call runs under this mutex. Unrelated names build in parallel.
+static BUILDING: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(Mutex::default);
+static FINISHED: std::sync::Condvar = std::sync::Condvar::new();
+pub(super) static WAITED: AtomicU64 = AtomicU64::new(0);
+
+struct Building<'a>(&'a str);
+
+impl<'a> Building<'a> {
+    fn enter(name: &'a str) -> Self {
+        let active = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(name) {
+            WAITED.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut active = FINISHED.wait_while(active, |names| names.contains(name)).unwrap_or_else(|e| e.into_inner());
+        active.insert(name.to_owned());
+        Self(name)
+    }
+}
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+        FINISHED.notify_all();
+    }
+}
+
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
 fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -589,10 +622,12 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        let pso = create()?;
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return Ok(pso);
     };
     let began = std::time::Instant::now();
+    let _building = coalesce_builds().then(|| Building::enter(name));
     let loaded = {
         let _all = one_call();
         let _one = same_name(name);
@@ -851,6 +886,75 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_builds_exclude_only_the_same_name_and_release_on_unwind() {
+        let first = Building::enter("stage07-first");
+        let other = Building::enter("stage07-other");
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _guard = Building::enter("stage07-first");
+                assert!(BUILDING.lock().unwrap().contains("stage07-other"));
+            });
+            drop(first);
+            waiter.join().unwrap();
+        });
+        drop(other);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = Building::enter("stage07-failed");
+            panic!("simulated failed build");
+        });
+        drop(Building::enter("stage07-failed"));
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark on a hardware pipeline library"]
+    fn stage07_pso_benchmark() {
+        let host = crate::host::host().expect("hardware host");
+        assert!(library().is_some());
+        let code = crate::host::compile(
+            r#"RWByteAddressBuffer dst : register(u0);
+            [RootSignature("UAV(u0)")][numthreads(1,1,1)]
+            void main(uint3 id:SV_DispatchThreadID) { dst.Store(4*id.x,id.x); }"#,
+            windows::core::s!("main"), windows::core::s!("cs_5_1"),
+        ).unwrap();
+        // SAFETY: the compiled shader contains its root signature.
+        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.unwrap();
+        let mut samples = Vec::new();
+        let mut totals = [0; 2];
+        for i in 0..36 {
+            let key = format!("stage07-cold-slot-{i}");
+            let start = std::sync::Barrier::new(4);
+            let began = std::time::Instant::now();
+            let before = [MADE.load(Ordering::Relaxed), LOADED.load(Ordering::Relaxed)];
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            // SAFETY: borrowed for these synchronous calls; root outlives all workers.
+                            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                            ..Default::default()
+                        };
+                        start.wait();
+                        // SAFETY: the shader and root described above remain live.
+                        unsafe {
+                            pipeline(&key, |lib, name| lib.LoadComputePipeline(name, &desc),
+                                || host.device.CreateComputePipelineState(&desc)).unwrap();
+                        }
+                    });
+                }
+            });
+            if i >= 4 {
+                samples.push(began.elapsed().as_micros());
+                totals[0] += MADE.load(Ordering::Relaxed) - before[0];
+                totals[1] += LOADED.load(Ordering::Relaxed) - before[1];
+            }
+        }
+        samples.sort_unstable();
+        assert_eq!(totals.iter().sum::<u64>(), 128);
+        eprintln!("rounds=32 made_loaded={totals:?} round_us_p50_p95_p99={:?}", [samples[15], samples[30], samples[31]]);
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {

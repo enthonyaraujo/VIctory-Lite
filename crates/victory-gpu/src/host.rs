@@ -327,10 +327,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
         let wait = std::time::Instant::now();
-        if a.fence.GetCompletedValue() < a.value {
+        let mut completed = a.fence.GetCompletedValue();
+        if completed < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            if WaitForSingleObject(a.event, INFINITE) != WAIT_OBJECT_0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            completed = a.fence.GetCompletedValue();
             MAPPED_FENCE_LATENCY.record(wait.elapsed().as_micros() as u64);
+        }
+        if !fence_reached(completed, a.value) {
+            device.GetDeviceRemovedReason()?;
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "mapping fence incomplete"));
         }
     }
     MAPPED_QUEUE_LATENCY.record(mapping.elapsed().as_micros() as u64);
@@ -505,6 +513,7 @@ fn sweep() {
     crate::book::check();
     let video = host().and_then(|h| h.video_memory());
     crate::residency::refresh(video);
+    card_budgets::trim(now, video);
     if crate::residency::idle_pressure_level() > 0 {
         crate::shadow::trim_idle_snapshots();
     }
@@ -1420,6 +1429,7 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        self.drop_budget_accounting();
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -3254,6 +3264,9 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
+    if completed == u64::MAX {
+        return 0;
+    }
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
@@ -3286,7 +3299,8 @@ mod relay_tests {
         assert_eq!(landable(&line, 4), 0);
         assert_eq!(landable(&line, 5), 3);
         assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(&line, u64::MAX - 1), 5);
+        assert_eq!(landable(&line, u64::MAX), 0, "device removal cannot complete flights");
         // Signals with no flight ahead land at once; behind one they wait.
         assert_eq!(landable(&[None, None], 0), 2);
         assert_eq!(landable(&[None, Some(9), None], 8), 1);
@@ -4054,6 +4068,7 @@ fn land() {
 #[cfg(test)]
 #[test]
 fn host_fence_completion_rejects_removed_device() {
+    assert_eq!(landable(&[None, Some(2), None], u64::MAX), 0);
     assert!(!fence_reached(u64::MAX, 1));
     assert!(!fence_reached(6, 7));
     assert!(fence_reached(7, 7));
@@ -4522,6 +4537,14 @@ mod font;
 mod menu;
 mod panel;
 mod place;
+mod card_budgets;
+
+fn create_card_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CREATE_RESIDENT").is_some_and(|v| v == "1"))
+}
+
+static CARD_IMPLICIT: AtomicU64 = AtomicU64::new(0);
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5969,9 +5992,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_host_fence(&self.fence, *submitted, self.event, "card readback");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6245,17 +6267,12 @@ impl Host {
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    wait_host_fence(&self.fence, *submitted, self.event, "settling flights");
+                    stood(waiting);
+                    working(true);
                 }
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -6783,23 +6800,17 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                    fail(format_args!("could not signal the synchronous submission ({e})"));
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                }
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                wait_host_fence(&self.fence, *submitted, self.event, "synchronous submission");
+                stood(started);
+                working(true);
             }
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
@@ -8347,9 +8358,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
-        name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        card_budgets::acquire(host()?)
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -10850,6 +10859,21 @@ impl Meter {
                     );
                 }
                 let (pressure, transitions, blocked) = crate::residency::profile_metrics();
+                let (pso_coalesce, pipelines) = crate::pipeline::library_metrics();
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    adaptive_memory = crate::residency::adaptive(),
+                    residency = crate::residency::experimental(),
+                    card_budget_pool = card_budgets::enabled(),
+                    card_create_resident = create_card_resident(),
+                    pso_coalesce,
+                    draw_dispatch_total = ?[crate::draw::drawn(), crate::draw::dispatched()],
+                    shader_cache_hits_misses_total = ?crate::shader_cache::counts(),
+                    pso_make_load_wait_wrapper_drop_total = ?pipelines,
+                    budget_created_reused_total_held_idle_bytes = ?card_budgets::metrics(),
+                    uav_created_resident_total = CARD_IMPLICIT.load(Ordering::Relaxed),
+                    "graphics pipeline telemetry (5s)"
+                );
                 let (ahead_idle, ahead_released) = crate::ahead::inventory();
                 let (local_budget, local_usage, nonlocal_budget, nonlocal_usage) =
                     vram.map_or((None, None, None, None), |[lb, lu, nb, nu]| (Some(lb), Some(lu), Some(nb), Some(nu)));
@@ -12206,11 +12230,12 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let implicit = create_card_resident();
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                if implicit { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -12221,7 +12246,19 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b, ResidentSource::Card, size.max(1)))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| {
+            let resource = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+            if !implicit {
+                resident(&self.device, resource, ResidentSource::Card, size.max(1))?;
+            }
+            // Older queued lists may observe descriptors published later.
+            // Keep the mapping flush even when creation established residency.
+            mapped(&self.device)?;
+            if implicit {
+                CARD_IMPLICIT.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -13354,3 +13391,6 @@ mod stage04_tests;
 #[cfg(test)]
 #[path = "host/stage05_tests.rs"]
 mod stage05_tests;
+
+#[cfg(test)]
+mod stage07_tests;

@@ -768,6 +768,13 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 mod library;
+#[cfg(all(windows, test))]
+pub(crate) use library::pipeline as test_cached_pipeline;
+#[cfg(windows)]
+pub(crate) fn library_metrics() -> (bool, [u64; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (library::coalesce_builds(), [&library::MADE, &library::LOADED, &library::WAITED, &host::RELEASED_PIPELINES].map(|n| n.load(Relaxed)))
+}
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
@@ -821,6 +828,20 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    #[test]
+    fn concurrent_lookups_share_identical_shader_bytes() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                shader("pixel", b"stage07 synthetic pixel container")
+            })).collect();
+            let shaders: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert!(shaders.iter().all(|s| Arc::ptr_eq(&shaders[0], s)));
+            assert!(!Arc::ptr_eq(&shaders[0], &shader("pixel", b"stage07 other container")));
+        });
     }
 
     #[test]
