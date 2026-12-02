@@ -64,3 +64,8 @@
 
 - Compared command re-recording and immutable D3D12 bundles at 4,096 draws per frame with ordered graphics, compute and copy work. Reuse passed byte and pixel validation across a shader change. Preparation and frame-time gains did not repeat across paired runs, so the bundle prototype stays in the benchmark.
 - A 120-frame DLSS presentation probe reproduced the Streamline warning only without its presentation proxy. Neither route showed increasing DXGI usage between samples at frames 30 and 120 with fixed inputs. See [ETAPA-09-ARQUITETURA-PIPELINE.md](optimization/ETAPA-09-ARQUITETURA-PIPELINE.md).
+
+### Stage 10 — Readbacks, Comparisons & CPU/GPU Synchronization
+
+- Added an opt-in contiguous card-readback recorder to the relay and synchronous production paths. The recorder retains range order, checks resource identity and keeps the original publication fence. The relay validates completion before exposing results.
+- Guarded 1080p experiments reduced readback command count and targeted fence overhead. Frame-time tails varied across paired runs. See [ETAPA-10-SINCRONIZACAO-READBACKS.md](optimization/ETAPA-10-SINCRONIZACAO-READBACKS.md).
