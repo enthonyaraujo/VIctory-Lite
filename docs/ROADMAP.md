@@ -51,9 +51,11 @@
 ### Stage 06.2 — Residency Calls, Paging & Staging (`Etapa 06.2`)
 - Attribute residency calls to their allocation paths. Experiment with resident-at-creation UPLOAD buffers and early staging reuse for copies with confirmed fence completion. See [ETAPA-06.2-RESIDENCIA-PAGINACAO.md](optimization/ETAPA-06.2-RESIDENCIA-PAGINACAO.md).
 
-### Stage 07 — Shader & Pipeline Optimization (`Etapa 07`)
-- Measure cold and warm cache costs, peak compile memory, pipeline compilation concurrency and descriptor heap scanning. Reassess hardware-aware defaults after residency and scheduling validation.
+### Stage 07 — Graphics Pipeline, Shaders & Card Buffers (`Etapa 07`)
+- On the RTX 3050 Laptop, reusing completed indirect-budget buffers removed all 256 post-warmup creations in the four-list churn test. Coordinating concurrent PSO requests cut builds from 97–99 to 32 per 128 requests. Draw GPU timestamps stayed near 0.98 ms and some submission P99 samples worsened. All three experiments default to off pending paired interactive frame times and longer memory-pressure runs. See [ETAPA-07-PIPELINE-GRAFICO.md](optimization/ETAPA-07-PIPELINE-GRAFICO.md).
 
-### Stage 08 — Stability & Performance Validation (`Etapa 08`)
-- Full controlled A/B validation across scenes, checkpoints, and hardware tiers.
-- Verify visual integrity, long-session stability (no freezes/leaks/crashes), and real FPS / P95 / P99 frame-time targets.
+### Stage 08 — Integration, Performance Profiles & Validation (`Etapa 08`)
+
+- Added opt-in LOW, BALANCED, PERFORMANCE and AUTO profiles to `victory play`. CONVENTIONAL remains the default. AUTO selected BALANCED on the reference RTX 3050 Laptop with the measured memory headroom.
+- Completed 86 controlled release runs. In the paired procedural scene, BALANCED reduced staging backing from 128 to 64 MiB and non-local peaks from 166–170 to 102–103 MiB. Byte and pixel comparisons passed. The two comparisons gave different directions for frame-time P99.
+- Paired title frame times, long sessions and physical hardware tiers beyond the reference Nitro remain open. See [ETAPA-08-PERFIS-DESEMPENHO.md](optimization/ETAPA-08-PERFIS-DESEMPENHO.md).

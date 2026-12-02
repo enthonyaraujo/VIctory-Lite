@@ -1243,6 +1243,21 @@ const MINE: [(usize, *const ()); 50] = [
     (137, list_reset_x as *const ()),
 ];
 
+/// Send authored commands through the same queue and workers as a title list.
+#[cfg(test)]
+pub(crate) fn scene_recording(work: super::External) -> Arc<Recording> {
+    assert!(on());
+    let mut front = Front::default();
+    front.begin(0, std::ptr::null());
+    for i in 0..256 {
+        front.put(Plain::STENCIL_REF as u64, &[i]);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    front.close();
+    front.submitted = true;
+    front.recording.take().unwrap()
+}
+
 #[cfg(test)]
 pub(crate) fn test_translate_synthetic_list(calls_per_list: usize, with_external: bool) -> (u64, bool, usize, u64) {
     let mut back = super::boxed(0, std::ptr::null(), false);

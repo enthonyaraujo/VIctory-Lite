@@ -13394,3 +13394,6 @@ mod stage05_tests;
 
 #[cfg(test)]
 mod stage07_tests;
+
+#[cfg(test)]
+mod stage08_tests;
