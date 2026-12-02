@@ -5,7 +5,7 @@ use windows::core::s;
 
 const W: u32 = 256;
 const H: u32 = 128;
-const BYTES: usize = (W * H * 4) as usize;
+const BUFFER_BYTES: usize = (W * H * 4) as usize;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const FRAMES: usize = 112;
 const WARM: usize = 12;
@@ -30,6 +30,7 @@ struct DrawBundle {
 
 struct Scene {
     bundle: std::sync::OnceLock<DrawBundle>,
+    coverage: [i32; 2],
     pipeline_key: &'static str,
     held: Mutex<Vec<ID3D12PipelineState>>,
     vs: Vec<u8>,
@@ -47,9 +48,11 @@ fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
 }
 
 impl Scene {
-    fn new(host: &Host, black: bool) -> Self {
+    fn new(host: &Host, black: bool, large: bool, coverage: [i32; 2]) -> Self {
         let vs = compile(SHADER, s!("vs"), s!("vs_5_1")).unwrap();
-        let source = if black {
+        let source = if black && large {
+            SHADER.replace("float4 ps() : SV_Target { return 1; }", "float4 ps(float4 pos : SV_Position) : SV_Target { return ((uint(pos.x) ^ uint(pos.y)) & 1) ? 1 : 0; }")
+        } else if black {
             SHADER.replace("return 1;", "return 0;")
         } else {
             SHADER.to_owned()
@@ -71,7 +74,10 @@ impl Scene {
                 .unwrap();
             Self {
                 bundle: Default::default(),
-                pipeline_key: if black {
+                coverage,
+                pipeline_key: if black && large {
+                    "stage10-checker-v1"
+                } else if black {
                     "stage09-procedural-black-v1"
                 } else {
                     "stage08-procedural-white-v1"
@@ -93,6 +99,7 @@ impl Scene {
         rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         draws: usize,
         reuse: bool,
+        extent: [u32; 2],
     ) {
         // SAFETY: the worker owns its open list. The scene, back buffer, RTV
         // and the list's independent UAV remain live until the submission fence.
@@ -137,14 +144,14 @@ impl Scene {
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: W as f32,
-                Height: H as f32,
+                Width: extent[0] as f32,
+                Height: extent[1] as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]);
             list.list.RSSetScissorRects(&[RECT {
-                right: 8,
-                bottom: 8,
+                right: self.coverage[0],
+                bottom: self.coverage[1],
                 ..Default::default()
             }]);
             if reuse {
@@ -296,8 +303,8 @@ struct CrossQueue {
 
 impl CrossQueue {
     fn new(host: &Host, scene: &Scene) -> Self {
-        let data = host.uav_buffer(BYTES as u64).unwrap();
-        let readback = host.read_back_buffer(BYTES as u64).unwrap();
+        let data = host.uav_buffer(BUFFER_BYTES as u64).unwrap();
+        let readback = host.read_back_buffer(BUFFER_BYTES as u64).unwrap();
         // SAFETY: a buffer implicitly promotes from COMMON in each execution
         // and decays at its end. Explicit queue waits order those executions.
         unsafe {
@@ -308,7 +315,7 @@ impl CrossQueue {
                 list.Dispatch(1, 1, 1);
             });
             let copy = QueuePass::new(host, D3D12_COMMAND_LIST_TYPE_COPY, |list| {
-                list.CopyBufferRegion(&readback, 0, &data, 0, BYTES as u64);
+                list.CopyBufferRegion(&readback, 0, &data, 0, BUFFER_BYTES as u64);
             });
             Self {
                 data,
@@ -320,7 +327,30 @@ impl CrossQueue {
         }
     }
 
-    fn complete(&self, host: &Host, frame: usize, shade: u8) -> u64 {
+    // The buffer was just written as COPY_DEST in this direct submission.
+    unsafe fn record_partial(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dest: &ID3D12Resource,
+        frame: usize,
+    ) {
+        // SAFETY: resources and both ranges stay live through the direct fence.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                &self.data,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let count = if frame % 32 < 16 { 256 } else { 64 };
+            let ranges = (0..count).map(|i| {
+                let offset = i * 256 + (i / 16) * 256;
+                (&self.data, offset, offset, 256)
+            });
+            readback::record(list, dest, ranges);
+        }
+    }
+
+    fn submit(&self, host: &Host, frame: usize) {
         let base = frame as u64 * 3;
         // SAFETY: single monotonic timeline; each GPU write is ordered before
         // the next consumer. Readback is mapped only after COPY completes.
@@ -332,18 +362,29 @@ impl CrossQueue {
                 pass.queue.ExecuteCommandLists(&[Some(pass.list.clone())]);
                 pass.queue.Signal(&self.fence, value + 1).unwrap();
             }
+        }
+    }
+
+    fn consume(&self, host: &Host, frame: usize, shade: u8, probe: bool) -> u64 {
+        let base = frame as u64 * 3;
+        // SAFETY: submission signals the copy fence before this buffer is observed.
+        unsafe {
             let start = Instant::now();
-            wait_host_fence(
-                &self.fence,
-                base + 3,
-                host.event,
-                "stage09 cross-queue readback",
-            );
+            if probe {
+                readback::wait(&self.fence, base + 3, host.event);
+            } else {
+                wait_host_fence(
+                    &self.fence,
+                    base + 3,
+                    host.event,
+                    "stage09 cross-queue readback",
+                );
+            }
             assert_eq!(self.fence.GetCompletedValue(), base + 3);
             let wait = start.elapsed().as_micros() as u64;
             let mut ptr = std::ptr::null_mut();
             self.readback.Map(0, None, Some(&mut ptr)).unwrap();
-            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), BYTES);
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), BUFFER_BYTES);
             assert_eq!(&bytes[4..8], &17u32.to_le_bytes());
             assert!(bytes[..4].iter().chain(&bytes[8..]).all(|&v| v == shade));
             self.readback.Unmap(0, None);
@@ -352,7 +393,11 @@ impl CrossQueue {
     }
 }
 
-fn location(resource: &ID3D12Resource, offset: Option<u64>) -> D3D12_TEXTURE_COPY_LOCATION {
+fn location(
+    resource: &ID3D12Resource,
+    offset: Option<u64>,
+    extent: [u32; 2],
+) -> D3D12_TEXTURE_COPY_LOCATION {
     // SAFETY: borrowed COM pointer. The owner survives recording and execution.
     let p = unsafe { std::mem::transmute_copy(resource) };
     if let Some(offset) = offset {
@@ -364,10 +409,10 @@ fn location(resource: &ID3D12Resource, offset: Option<u64>) -> D3D12_TEXTURE_COP
                     Offset: offset,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                         Format: FORMAT,
-                        Width: W,
-                        Height: H,
+                        Width: extent[0],
+                        Height: extent[1],
                         Depth: 1,
-                        RowPitch: W * 4,
+                        RowPitch: extent[0] * 4,
                     },
                 },
             },
@@ -386,26 +431,39 @@ fn location(resource: &ID3D12Resource, offset: Option<u64>) -> D3D12_TEXTURE_COP
 #[test]
 #[ignore = "guarded release benchmark with a real swap chain"]
 fn stage08_presented_scene() {
-    presented_scene(256, false, false)
+    presented_scene(256, false, false, false)
 }
 
 #[test]
 #[ignore = "guarded 4096-draw release benchmark on AC power"]
 fn stage09_presented_scene() {
-    presented_scene(512, true, false)
+    presented_scene(512, true, false, false)
 }
 
 #[test]
 #[ignore = "guarded 4096-draw bundle comparison on AC power"]
 fn stage09_bundle_scene() {
-    presented_scene(512, true, true)
+    presented_scene(512, true, true, false)
 }
 
-fn presented_scene(draws: usize, profile: bool, reuse: bool) {
+#[test]
+#[ignore = "guarded 1080p readback benchmark on AC power"]
+fn stage10_readback_scene() {
+    presented_scene(512, true, false, true)
+}
+
+fn presented_scene(draws: usize, profile: bool, reuse: bool, large: bool) {
+    let overlap = large && std::env::var_os("VICTORY_TEST_OVERLAP").is_some_and(|v| v == "1");
+    let streamed = large && std::env::var_os("VICTORY_TEST_STREAMED").is_some_and(|v| v == "1");
+    let warm = if streamed { 80 } else { WARM };
+    let coverage = if streamed { [96, 48] } else { [8, 8] };
+    let extent = if large { [1920, 1080] } else { [W, H] };
+    let bytes = (extent[0] * extent[1] * 4) as usize;
+    let frames = if large { warm + 400 } else { FRAMES };
     let host = host().unwrap();
-    let white = Arc::new(Scene::new(host, false));
-    let black = profile.then(|| Arc::new(Scene::new(host, true)));
-    let hwnd = window(W, H).unwrap();
+    let white = Arc::new(Scene::new(host, false, large, coverage));
+    let black = profile.then(|| Arc::new(Scene::new(host, true, large, coverage)));
+    let hwnd = window(extent[0], extent[1]).unwrap();
     // SAFETY: the swap chain is attached to our window and uses the same
     // direct queue as Host::execute; all frame resources live past its fence.
     unsafe {
@@ -415,8 +473,8 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 &host.queue,
                 hwnd,
                 &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: W,
-                    Height: H,
+                    Width: extent[0],
+                    Height: extent[1],
                     Format: FORMAT,
                     BufferCount: 2,
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -433,13 +491,15 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             .unwrap()
             .cast()
             .unwrap();
-        let readback = host.read_back_buffer(BYTES as u64 + 32).unwrap();
+        let readback = host
+            .read_back_buffer(bytes as u64 + if overlap { 48 } else { 32 })
+            .unwrap();
         let mut queries = None;
         host.device
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 4,
+                    Count: if overlap { 6 } else { 4 },
                     NodeMask: 0,
                 },
                 &mut queries,
@@ -448,8 +508,10 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
         let queries: ID3D12QueryHeap = queries.unwrap();
         let hz = host.queue.GetTimestampFrequency().unwrap();
         let cross = profile.then(|| CrossQueue::new(host, &white));
+        let early = overlap.then(|| host.read_back_buffer(BUFFER_BYTES as u64).unwrap());
         let mut waits = Vec::new();
         let mut auxiliary_us = [0.0; 2];
+        let mut partial_us = Vec::new();
         let mut category_ticks = [0u64; 3];
         let mut samples = Vec::new();
         let mut cpu = Vec::new();
@@ -458,8 +520,12 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
         let mut before = (0, 0, 0);
         let mut peak = [0; 2];
         let mut cache_warm = [0; 4];
-        for frame in 0..FRAMES {
-            if frame == WARM {
+        // Each slot is distinct image content read by the GPU. At the streaming
+        // tier keep up to 64 mapped uploads, updating alternating halves after
+        // the last consumer fence. Grow only as frames touch new slots.
+        let mut images = Vec::new();
+        for frame in 0..frames {
+            if frame == warm {
                 last = Instant::now();
                 let (made, reuse, _) = card_budgets::metrics();
                 before = (made, reuse, RESIDENT[0].load(Ordering::Relaxed));
@@ -468,7 +534,7 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             }
             // The replacement PSO has a different output. Replaying a stale
             // bundle across this generation fails the per-pixel comparison.
-            let next_generation = profile && frame >= WARM + 50;
+            let next_generation = profile && (frame - frame.min(warm)) / 50 % 2 == 1;
             let scene = if next_generation {
                 black.as_ref().unwrap()
             } else {
@@ -480,31 +546,60 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             let rtv = host.rtv(Some(&target), None);
             // Vary the demand for 128 KiB slices in bounded 16-frame bursts.
             let slices = if frame % 32 < 16 { 8 } else { 1 };
-            let (piece, upload, offset, ptr) =
-                crate::pool::staging(host, (BYTES * slices) as u64, (1, frame as u64), true)
-                    .unwrap()
-                    .unwrap();
+            let (piece, upload, offset, ptr) = crate::pool::staging(
+                host,
+                (BUFFER_BYTES * slices) as u64,
+                (1, frame as u64),
+                true,
+            )
+            .unwrap()
+            .unwrap();
             let shade = (frame % 200) as u8;
-            std::ptr::write_bytes(ptr, shade, BYTES * slices);
+            std::ptr::write_bytes(ptr, shade, BUFFER_BYTES * slices);
+            let mut background = [shade; 2];
+            let persistent = if large {
+                let index = if streamed { frame % 64 } else { 0 };
+                if index == images.len() {
+                    let (image, ptr) = host.upload_buffer(bytes as u64).unwrap();
+                    std::ptr::write_bytes(ptr, shade, bytes);
+                    images.push((image, ptr, background));
+                }
+                let (image, ptr, colours) = &mut images[index];
+                if streamed {
+                    let half = (frame / 64) % 2;
+                    std::ptr::write_bytes(ptr.add(half * (bytes / 2)), shade, bytes / 2);
+                    colours[half] = shade;
+                    background = *colours;
+                } else {
+                    std::ptr::write_bytes(*ptr, shade, bytes);
+                }
+                Some(&*image)
+            } else {
+                None
+            };
             let first = host.new_list().unwrap();
             first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             if let Some(cross) = &cross {
                 first
                     .list
-                    .CopyBufferRegion(&cross.data, 0, &upload, offset, BYTES as u64);
+                    .CopyBufferRegion(&cross.data, 0, &upload, offset, BUFFER_BYTES as u64);
             }
             first.list.ResourceBarrier(&[transition(
                 &target,
                 D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            for slice in 0..slices {
+            for slice in 0..if large { 1 } else { slices } {
+                let (texture_upload, at) = persistent
+                    .map_or((&upload, offset + (slice * BUFFER_BYTES) as u64), |buf| {
+                        (buf, 0)
+                    });
                 first.list.CopyTextureRegion(
-                    &location(&target, None),
+                    &location(&target, None, extent),
                     0,
                     0,
                     0,
-                    &location(&upload, Some(offset + (slice * BYTES) as u64)),
+                    &location(texture_upload, Some(at), extent),
                     None,
                 );
             }
@@ -516,12 +611,32 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             if profile {
                 first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             }
+            if overlap {
+                first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 4);
+                cross
+                    .as_ref()
+                    .unwrap()
+                    .record_partial(&first.list, early.as_ref().unwrap(), frame);
+                first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 5);
+                first.list.ResolveQueryData(
+                    &queries,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    4,
+                    2,
+                    &readback,
+                    bytes as u64 + 32,
+                );
+            }
             first.close();
+            if overlap {
+                host.execute_sync_internal(&first);
+                cross.as_ref().unwrap().submit(host, frame);
+            }
             let r = (0..8)
                 .map(|_| {
                     let scene = Arc::clone(scene);
                     crate::list::thin::scene_recording(Box::new(move |list| {
-                        scene.record(host, list, rtv, draws, reuse);
+                        scene.record(host, list, rtv, draws, reuse, extent);
                         false
                     }))
                 })
@@ -536,11 +651,11 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             end.list.CopyTextureRegion(
-                &location(&readback, Some(0)),
+                &location(&readback, Some(0), extent),
                 0,
                 0,
                 0,
-                &location(&target, None),
+                &location(&target, None, extent),
                 None,
             );
             end.list.ResourceBarrier(&[transition(
@@ -559,8 +674,15 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 0,
                 if profile { 4 } else { 2 },
                 &readback,
-                BYTES as u64,
+                bytes as u64,
             );
+            if large && !overlap {
+                cross.as_ref().unwrap().record_partial(
+                    &end.list,
+                    &cross.as_ref().unwrap().readback,
+                    frame,
+                );
+            }
             end.close();
             let backs = r
                 .iter()
@@ -571,14 +693,35 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 .collect::<Vec<_>>();
             let (taken, order) = crate::list::detach(&backs);
             assert_eq!(order.len(), 8);
-            let mut lists = vec![&first];
+            let mut lists = Vec::with_capacity(order.len() + 2);
+            if !overlap {
+                lists.push(&first);
+            }
             lists.extend(order.iter().map(|&i| taken[i].host()));
             lists.push(&end);
             let prep = begin.elapsed().as_micros() as u64;
             host.execute(&lists);
             if let Some(cross) = &cross {
-                let us = cross.complete(host, frame, shade);
-                if frame >= WARM {
+                if large {
+                    let mut ptr = std::ptr::null_mut();
+                    let ready = early.as_ref().unwrap_or(&cross.readback);
+                    ready.Map(0, None, Some(&mut ptr)).unwrap();
+                    let count = if frame % 32 < 16 { 256 } else { 64 };
+                    for i in 0..count {
+                        let offset = i * 256 + (i / 16) * 256;
+                        assert!(
+                            std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), 256)
+                                .iter()
+                                .all(|&v| v == shade)
+                        );
+                    }
+                    ready.Unmap(0, None);
+                }
+                if !overlap {
+                    cross.submit(host, frame);
+                }
+                let us = cross.consume(host, frame, shade, overlap);
+                if frame >= warm {
                     waits.push(us);
                     for (i, pass) in [&cross.compute, &cross.copy].iter().enumerate() {
                         auxiliary_us[i] +=
@@ -600,25 +743,38 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             }
             let mut mapped = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut mapped)).unwrap();
-            for y in 0..H as usize {
+            for y in 0..extent[1] as usize {
                 let row = std::slice::from_raw_parts(
-                    mapped.cast::<u8>().add(y * W as usize * 4),
-                    W as usize * 4,
+                    mapped.cast::<u8>().add(y * extent[0] as usize * 4),
+                    extent[0] as usize * 4,
                 );
-                let split = if y < 8 { 32 } else { 0 };
+                let split = if y < coverage[1] as usize {
+                    coverage[0] as usize * 4
+                } else {
+                    0
+                };
+                let row_shade = background[usize::from(y >= extent[1] as usize / 2)];
                 assert!(
-                    row[..split].iter().all(|&v| v == foreground)
-                        && row[split..].iter().all(|&v| v == shade),
+                    row[..split].iter().enumerate().all(|(i, &v)| v
+                        == if large && next_generation && ((i / 4) ^ y) & 1 != 0 {
+                            255
+                        } else {
+                            foreground
+                        })
+                        && row[split..].iter().all(|&v| v == row_shade),
                     "pixel mismatch frame {frame} row {y}"
                 );
             }
-            let t = mapped.cast::<u8>().add(BYTES).cast::<u64>();
-            if profile && frame >= WARM {
+            let t = mapped.cast::<u8>().add(bytes).cast::<u64>();
+            if profile && frame >= warm {
                 for (i, total) in category_ticks.iter_mut().enumerate() {
                     *total += *t.add(i + 1) - *t.add(i);
                 }
             }
             let gpu_us = (*t.add(if profile { 3 } else { 1 }) - *t) * 1_000_000 / hz;
+            if overlap && frame >= warm {
+                partial_us.push((*t.add(5) - *t.add(4)) * 1_000_000 / hz);
+            }
             readback.Unmap(0, None);
             assert_eq!(
                 swap.Present(0, DXGI_PRESENT(0)).0,
@@ -626,10 +782,13 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 "Present must succeed with S_OK"
             );
             let now = Instant::now();
-            if frame >= WARM {
+            if frame >= warm {
                 samples.push((now - last).as_micros() as u64);
                 gpu.push(gpu_us);
                 cpu.push(prep);
+            }
+            if large && (frame + 1) % 20 == 0 {
+                eprintln!("stage10 completed={}", frame + 1);
             }
             last = now;
             let staging = crate::pool::summaries().unwrap().1;
@@ -639,11 +798,21 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
                 eprintln!("first_frame_pso={:?}", crate::pipeline::library_metrics().1);
             }
         }
+        if large {
+            eprintln!(
+                "stage10 ranges_commands_bytes={:?} ready_wait_us={:?}",
+                readback::metrics(),
+                readback::waits()
+            );
+        }
         let seconds = samples.iter().sum::<u64>() as f64 / 1e6;
         let pct = |v: &mut Vec<u64>| {
             v.sort_unstable();
-            [v[49], v[94], v[98]]
+            [50, 95, 99].map(|p| v[(v.len() * p).div_ceil(100) - 1])
         };
+        if overlap {
+            eprintln!("stage10 partial_gpu_us={:?}", pct(&mut partial_us));
+        }
         if profile {
             let us = category_ticks.map(|n| n as f64 * 1e6 / hz as f64 / samples.len() as f64);
             eprintln!(
@@ -659,8 +828,8 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
             sorted.sort_unstable();
             eprintln!(
                 "median_fps={} longest_us={}",
-                1e6 / sorted[49] as f64,
-                sorted[99]
+                1e6 / sorted[(sorted.len() - 1) / 2] as f64,
+                sorted[sorted.len() - 1]
             );
         }
         let ft = pct(&mut samples);
@@ -671,13 +840,19 @@ fn presented_scene(draws: usize, profile: bool, reuse: bool) {
         let pso = crate::pipeline::library_metrics().1;
         let warm_pso = std::array::from_fn::<_, 4, _>(|i| pso[i] - cache_warm[i]);
         eprintln!(
-            "stage08 frames=100 fps={:.2} low1={:.2} frame_us={ft:?} prep_us={cp:?} gpu_us={gp:?} workers={workers} policy={} thin_us_total={thin} staging_peak_bytes={peak:?} resident_calls={} budgets={:?} warm_pso={warm_pso:?} verified_pixels={} flags={:?}",
-            100.0 / seconds,
-            1e6 / (*samples.last().unwrap() as f64),
+            "stage08 frames={} fps={:.2} low1={:.2} frame_us={ft:?} prep_us={cp:?} gpu_us={gp:?} workers={workers} policy={} thin_us_total={thin} staging_peak_bytes={peak:?} resident_calls={} budgets={:?} warm_pso={warm_pso:?} verified_pixels={} flags={:?}",
+            samples.len(),
+            samples.len() as f64 / seconds,
+            1e6 * samples.len().div_ceil(100) as f64
+                / samples
+                    .iter()
+                    .rev()
+                    .take(samples.len().div_ceil(100))
+                    .sum::<u64>() as f64,
             crate::cores::scheduling_policy().as_str(),
             RESIDENT[0].load(Ordering::Relaxed) - before.2,
             [made - before.0, reuse - before.1],
-            100 * W * H,
+            samples.len() * bytes / 4,
             [
                 crate::residency::adaptive(),
                 crate::residency::experimental(),
