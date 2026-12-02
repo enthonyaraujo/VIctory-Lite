@@ -2080,7 +2080,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    let dlss_only = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|value| value.trim() == "0");
+    asked.framegen = !asked.present_hook && !dlss_only;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -2094,7 +2095,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         } else if asked.framegen {
             "NOT supported"
         } else {
-            "not asked for (VICTORY_STREAMLINE_PRESENT=1)"
+            "not asked for"
         }
     ));
     if !device {
@@ -2157,11 +2158,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // (`VICTORY_STREAMLINE_PRESENT=1`: DLSS alone, with a present through
         // Streamline's proxy of our swap chain after each upscaling, more of
         // them than Streamline waits for a present.)
-        let hooked = present && asked.present_hook && !framegen;
-        for round in 0..if hooked { 120 } else { 3 } {
-            if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
-            }
+        let check_presents = present && (asked.present_hook || dlss_only) && !framegen;
+        for round in 0..if check_presents { 120 } else { 3 } {
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
                 Ok(list) => list,
@@ -2192,10 +2190,17 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             }
+            if check_presents {
+                host.present_planes(&base, 0, None, round + 1);
+                if matches!(round, 0 | 29 | 59 | 89 | 119) {
+                    let usage = host.video_memory_groups().map(|groups| groups.map(|g| g[1]));
+                    eprintln!("upscaler-check completed={} dxgi_local_nonlocal_bytes={usage:?}", round + 1);
+                }
+            }
         }
-        lines.push(if hooked {
+        lines.push(if check_presents {
             format!(
-                "DLSS ran 120 times on stand-in textures with a present after each; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); the device is fine",
+                "DLSS ran 120 times on stand-in textures with a present after each; our swap chain is {}Streamline's proxy of it; the device is fine",
                 if PRESENT_HOOKED.load(Relaxed) { "" } else { "NOT " }
             )
         } else {
