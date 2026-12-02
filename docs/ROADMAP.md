@@ -59,3 +59,8 @@
 - Added opt-in LOW, BALANCED, PERFORMANCE and AUTO profiles to `victory play`. CONVENTIONAL remains the default. AUTO selected BALANCED on the reference RTX 3050 Laptop with the measured memory headroom.
 - Completed 86 controlled release runs. In the paired procedural scene, BALANCED reduced staging backing from 128 to 64 MiB and non-local peaks from 166–170 to 102–103 MiB. Byte and pixel comparisons passed. The two comparisons gave different directions for frame-time P99.
 - Paired title frame times, long sessions and physical hardware tiers beyond the reference Nitro remain open. See [ETAPA-08-PERFIS-DESEMPENHO.md](optimization/ETAPA-08-PERFIS-DESEMPENHO.md).
+
+### Stage 09 — CPU/GPU Pipeline Architecture (`Etapa 09`)
+
+- Compared command re-recording and immutable D3D12 bundles at 4,096 draws per frame with ordered graphics, compute and copy work. Reuse passed byte and pixel validation across a shader change. Preparation and frame-time gains did not repeat across paired runs, so the bundle prototype stays in the benchmark.
+- A 120-frame DLSS presentation probe reproduced the Streamline warning only without its presentation proxy. Neither route showed increasing DXGI usage between samples at frames 30 and 120 with fixed inputs. See [ETAPA-09-ARQUITETURA-PIPELINE.md](optimization/ETAPA-09-ARQUITETURA-PIPELINE.md).

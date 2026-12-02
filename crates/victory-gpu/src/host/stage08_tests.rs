@@ -20,7 +20,17 @@ RWByteAddressBuffer notes : register(u0);
 void cs() { notes.Store(4, 17); }
 "#;
 
+// Owned by one immutable scene generation. No guest address, descriptor handle,
+// or per-frame state is captured. The fixture waits for each submission.
+struct DrawBundle {
+    list: ID3D12GraphicsCommandList,
+    _allocator: ID3D12CommandAllocator,
+    _pipeline: ID3D12PipelineState,
+}
+
 struct Scene {
+    bundle: std::sync::OnceLock<DrawBundle>,
+    pipeline_key: &'static str,
     held: Mutex<Vec<ID3D12PipelineState>>,
     vs: Vec<u8>,
     ps: Vec<u8>,
@@ -37,9 +47,14 @@ fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
 }
 
 impl Scene {
-    fn new(host: &Host) -> Self {
+    fn new(host: &Host, black: bool) -> Self {
         let vs = compile(SHADER, s!("vs"), s!("vs_5_1")).unwrap();
-        let ps = compile(SHADER, s!("ps"), s!("ps_5_1")).unwrap();
+        let source = if black {
+            SHADER.replace("return 1;", "return 0;")
+        } else {
+            SHADER.to_owned()
+        };
+        let ps = compile(&source, s!("ps"), s!("ps_5_1")).unwrap();
         let cs = compile(SHADER, s!("cs"), s!("cs_5_1")).unwrap();
         // SAFETY: embedded signatures and shader bytecode live through creation.
         unsafe {
@@ -55,6 +70,12 @@ impl Scene {
                 })
                 .unwrap();
             Self {
+                bundle: Default::default(),
+                pipeline_key: if black {
+                    "stage09-procedural-black-v1"
+                } else {
+                    "stage08-procedural-white-v1"
+                },
                 held: Mutex::default(),
                 vs,
                 ps,
@@ -65,7 +86,14 @@ impl Scene {
         }
     }
 
-    fn record(&self, host: &Host, list: &HostList, rtv: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    fn record(
+        &self,
+        host: &Host,
+        list: &HostList,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        draws: usize,
+        reuse: bool,
+    ) {
         // SAFETY: the worker owns its open list. The scene, back buffer, RTV
         // and the list's independent UAV remain live until the submission fence.
         unsafe {
@@ -92,7 +120,7 @@ impl Scene {
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             desc.RTVFormats[0] = FORMAT;
             let pso = crate::pipeline::test_cached_pipeline(
-                "stage08-procedural-white-v1",
+                self.pipeline_key,
                 |lib, key| lib.LoadGraphicsPipeline(key, &desc),
                 || host.device.CreateGraphicsPipelineState(&desc),
             )
@@ -119,11 +147,207 @@ impl Scene {
                 bottom: 8,
                 ..Default::default()
             }]);
-            for _ in 0..256 {
-                list.list.DrawInstanced(3, 1, 0, 0);
+            if reuse {
+                let bundle = self.bundle.get_or_init(|| {
+                    let allocator: ID3D12CommandAllocator = host
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE)
+                        .unwrap();
+                    let commands: ID3D12GraphicsCommandList = host
+                        .device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, &allocator, &pso)
+                        .unwrap();
+                    commands.IASetPrimitiveTopology(
+                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    );
+                    for _ in 0..draws {
+                        commands.DrawInstanced(3, 1, 0, 0);
+                    }
+                    commands.Close().unwrap();
+                    DrawBundle {
+                        list: commands,
+                        _allocator: allocator,
+                        _pipeline: pso.clone(),
+                    }
+                });
+                list.list.ExecuteBundle(&bundle.list);
+            } else {
+                for _ in 0..draws {
+                    list.list.DrawInstanced(3, 1, 0, 0);
+                }
             }
             // Native command lists do not retain referenced PSOs.
             self.held.lock().unwrap().push(pso);
+        }
+    }
+}
+
+// Stage 09's upload, shader write and readback use three real queue timelines.
+// Both closed lists are immutable. The CPU verifies the final fence before
+// reusing the buffer or submitting either list again.
+struct PassTimer {
+    heap: ID3D12QueryHeap,
+    output: ID3D12Resource,
+    frequency: u64,
+}
+
+impl PassTimer {
+    fn elapsed_us(&self) -> f64 {
+        // SAFETY: the chained COPY fence completed after the query resolve.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            self.output.Map(0, None, Some(&mut p)).unwrap();
+            let t = p.cast::<u64>();
+            let delta = *t.add(1) - *t;
+            self.output.Unmap(0, None);
+            delta as f64 * 1e6 / self.frequency as f64
+        }
+    }
+}
+
+struct QueuePass {
+    timer: Option<PassTimer>,
+    queue: ID3D12CommandQueue,
+    list: ID3D12CommandList,
+    _allocator: ID3D12CommandAllocator,
+}
+
+impl QueuePass {
+    fn new(
+        host: &Host,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Self {
+        // SAFETY: one allocator and matching list type per queue. Caller keeps
+        // all referenced resources alive until the last frame is verified.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: kind,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator = host.device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, kind, &allocator, None)
+                .unwrap();
+            let copy = kind == D3D12_COMMAND_LIST_TYPE_COPY;
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = !copy
+                || (host
+                    .device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&mut options as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS3).cast(),
+                        std::mem::size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+                    && options.CopyQueueTimestampQueriesSupported.as_bool());
+            let timer = supported.then(|| {
+                let mut heap = None;
+                host.device
+                    .CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC {
+                            Type: if copy {
+                                D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
+                            } else {
+                                D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+                            },
+                            Count: 2,
+                            NodeMask: 0,
+                        },
+                        &mut heap,
+                    )
+                    .unwrap();
+                PassTimer {
+                    heap: heap.unwrap(),
+                    output: host.read_back_buffer(16).unwrap(),
+                    frequency: queue.GetTimestampFrequency().unwrap(),
+                }
+            });
+            if let Some(t) = &timer {
+                list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
+            record(&list);
+            if let Some(t) = &timer {
+                list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &t.output, 0);
+            }
+            list.Close().unwrap();
+            Self {
+                queue,
+                timer,
+                list: list.cast().unwrap(),
+                _allocator: allocator,
+            }
+        }
+    }
+}
+
+struct CrossQueue {
+    data: ID3D12Resource,
+    readback: ID3D12Resource,
+    compute: QueuePass,
+    copy: QueuePass,
+    fence: ID3D12Fence,
+}
+
+impl CrossQueue {
+    fn new(host: &Host, scene: &Scene) -> Self {
+        let data = host.uav_buffer(BYTES as u64).unwrap();
+        let readback = host.read_back_buffer(BYTES as u64).unwrap();
+        // SAFETY: a buffer implicitly promotes from COMMON in each execution
+        // and decays at its end. Explicit queue waits order those executions.
+        unsafe {
+            let compute = QueuePass::new(host, D3D12_COMMAND_LIST_TYPE_COMPUTE, |list| {
+                list.SetComputeRootSignature(&scene.compute_root);
+                list.SetPipelineState(&scene.compute);
+                list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+            });
+            let copy = QueuePass::new(host, D3D12_COMMAND_LIST_TYPE_COPY, |list| {
+                list.CopyBufferRegion(&readback, 0, &data, 0, BYTES as u64);
+            });
+            Self {
+                data,
+                readback,
+                compute,
+                copy,
+                fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+            }
+        }
+    }
+
+    fn complete(&self, host: &Host, frame: usize, shade: u8) -> u64 {
+        let base = frame as u64 * 3;
+        // SAFETY: single monotonic timeline; each GPU write is ordered before
+        // the next consumer. Readback is mapped only after COPY completes.
+        unsafe {
+            host.queue.Signal(&self.fence, base + 1).unwrap();
+            for (i, pass) in [&self.compute, &self.copy].into_iter().enumerate() {
+                let value = base + 1 + i as u64;
+                pass.queue.Wait(&self.fence, value).unwrap();
+                pass.queue.ExecuteCommandLists(&[Some(pass.list.clone())]);
+                pass.queue.Signal(&self.fence, value + 1).unwrap();
+            }
+            let start = Instant::now();
+            wait_host_fence(
+                &self.fence,
+                base + 3,
+                host.event,
+                "stage09 cross-queue readback",
+            );
+            assert_eq!(self.fence.GetCompletedValue(), base + 3);
+            let wait = start.elapsed().as_micros() as u64;
+            let mut ptr = std::ptr::null_mut();
+            self.readback.Map(0, None, Some(&mut ptr)).unwrap();
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), BYTES);
+            assert_eq!(&bytes[4..8], &17u32.to_le_bytes());
+            assert!(bytes[..4].iter().chain(&bytes[8..]).all(|&v| v == shade));
+            self.readback.Unmap(0, None);
+            wait
         }
     }
 }
@@ -162,8 +386,25 @@ fn location(resource: &ID3D12Resource, offset: Option<u64>) -> D3D12_TEXTURE_COP
 #[test]
 #[ignore = "guarded release benchmark with a real swap chain"]
 fn stage08_presented_scene() {
+    presented_scene(256, false, false)
+}
+
+#[test]
+#[ignore = "guarded 4096-draw release benchmark on AC power"]
+fn stage09_presented_scene() {
+    presented_scene(512, true, false)
+}
+
+#[test]
+#[ignore = "guarded 4096-draw bundle comparison on AC power"]
+fn stage09_bundle_scene() {
+    presented_scene(512, true, true)
+}
+
+fn presented_scene(draws: usize, profile: bool, reuse: bool) {
     let host = host().unwrap();
-    let scene = Arc::new(Scene::new(host));
+    let white = Arc::new(Scene::new(host, false));
+    let black = profile.then(|| Arc::new(Scene::new(host, true)));
     let hwnd = window(W, H).unwrap();
     // SAFETY: the swap chain is attached to our window and uses the same
     // direct queue as Host::execute; all frame resources live past its fence.
@@ -192,13 +433,13 @@ fn stage08_presented_scene() {
             .unwrap()
             .cast()
             .unwrap();
-        let readback = host.read_back_buffer(BYTES as u64 + 16).unwrap();
+        let readback = host.read_back_buffer(BYTES as u64 + 32).unwrap();
         let mut queries = None;
         host.device
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2,
+                    Count: 4,
                     NodeMask: 0,
                 },
                 &mut queries,
@@ -206,6 +447,10 @@ fn stage08_presented_scene() {
             .unwrap();
         let queries: ID3D12QueryHeap = queries.unwrap();
         let hz = host.queue.GetTimestampFrequency().unwrap();
+        let cross = profile.then(|| CrossQueue::new(host, &white));
+        let mut waits = Vec::new();
+        let mut auxiliary_us = [0.0; 2];
+        let mut category_ticks = [0u64; 3];
         let mut samples = Vec::new();
         let mut cpu = Vec::new();
         let mut gpu = Vec::new();
@@ -221,6 +466,15 @@ fn stage08_presented_scene() {
                 cache_warm = crate::pipeline::library_metrics().1;
                 let _ = crate::list::thin::metrics();
             }
+            // The replacement PSO has a different output. Replaying a stale
+            // bundle across this generation fails the per-pixel comparison.
+            let next_generation = profile && frame >= WARM + 50;
+            let scene = if next_generation {
+                black.as_ref().unwrap()
+            } else {
+                &white
+            };
+            let foreground = if next_generation { 0 } else { 255 };
             let begin = Instant::now();
             let target: ID3D12Resource = swap.GetBuffer(swap.GetCurrentBackBufferIndex()).unwrap();
             let rtv = host.rtv(Some(&target), None);
@@ -234,6 +488,11 @@ fn stage08_presented_scene() {
             std::ptr::write_bytes(ptr, shade, BYTES * slices);
             let first = host.new_list().unwrap();
             first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            if let Some(cross) = &cross {
+                first
+                    .list
+                    .CopyBufferRegion(&cross.data, 0, &upload, offset, BYTES as u64);
+            }
             first.list.ResourceBarrier(&[transition(
                 &target,
                 D3D12_RESOURCE_STATE_PRESENT,
@@ -254,17 +513,23 @@ fn stage08_presented_scene() {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )]);
+            if profile {
+                first.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            }
             first.close();
             let r = (0..8)
                 .map(|_| {
-                    let scene = Arc::clone(&scene);
+                    let scene = Arc::clone(scene);
                     crate::list::thin::scene_recording(Box::new(move |list| {
-                        scene.record(host, list, rtv);
+                        scene.record(host, list, rtv, draws, reuse);
                         false
                     }))
                 })
                 .collect::<Vec<_>>();
             let end = host.new_list().unwrap();
+            if profile {
+                end.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            }
             end.list.ResourceBarrier(&[transition(
                 &target,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -283,12 +548,16 @@ fn stage08_presented_scene() {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_PRESENT,
             )]);
-            end.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            end.list.EndQuery(
+                &queries,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                if profile { 3 } else { 1 },
+            );
             end.list.ResolveQueryData(
                 &queries,
                 D3D12_QUERY_TYPE_TIMESTAMP,
                 0,
-                2,
+                if profile { 4 } else { 2 },
                 &readback,
                 BYTES as u64,
             );
@@ -307,6 +576,16 @@ fn stage08_presented_scene() {
             lists.push(&end);
             let prep = begin.elapsed().as_micros() as u64;
             host.execute(&lists);
+            if let Some(cross) = &cross {
+                let us = cross.complete(host, frame, shade);
+                if frame >= WARM {
+                    waits.push(us);
+                    for (i, pass) in [&cross.compute, &cross.copy].iter().enumerate() {
+                        auxiliary_us[i] +=
+                            pass.timer.as_ref().map_or(f64::NAN, PassTimer::elapsed_us);
+                    }
+                }
+            }
             for item in &taken {
                 let notes =
                     item.host().budget.get().unwrap().as_ref().unwrap().data() as *const u32;
@@ -328,13 +607,18 @@ fn stage08_presented_scene() {
                 );
                 let split = if y < 8 { 32 } else { 0 };
                 assert!(
-                    row[..split].iter().all(|&v| v == 255)
+                    row[..split].iter().all(|&v| v == foreground)
                         && row[split..].iter().all(|&v| v == shade),
                     "pixel mismatch frame {frame} row {y}"
                 );
             }
             let t = mapped.cast::<u8>().add(BYTES).cast::<u64>();
-            let gpu_us = (*t.add(1) - *t) * 1_000_000 / hz;
+            if profile && frame >= WARM {
+                for (i, total) in category_ticks.iter_mut().enumerate() {
+                    *total += *t.add(i + 1) - *t.add(i);
+                }
+            }
+            let gpu_us = (*t.add(if profile { 3 } else { 1 }) - *t) * 1_000_000 / hz;
             readback.Unmap(0, None);
             assert_eq!(
                 swap.Present(0, DXGI_PRESENT(0)).0,
@@ -360,6 +644,25 @@ fn stage08_presented_scene() {
             v.sort_unstable();
             [v[49], v[94], v[98]]
         };
+        if profile {
+            let us = category_ticks.map(|n| n as f64 * 1e6 / hz as f64 / samples.len() as f64);
+            eprintln!(
+                "stage09 draws={} gpu_mean_us_upload_render_readback={us:?}",
+                draws * 8
+            );
+            eprintln!("cross_queue_cpu_fence_us={:?}", pct(&mut waits));
+            eprintln!(
+                "compute_copy_mean_us={:?}",
+                auxiliary_us.map(|v| v / samples.len() as f64)
+            );
+            let mut sorted = samples.clone();
+            sorted.sort_unstable();
+            eprintln!(
+                "median_fps={} longest_us={}",
+                1e6 / sorted[49] as f64,
+                sorted[99]
+            );
+        }
         let ft = pct(&mut samples);
         let cp = pct(&mut cpu);
         let gp = pct(&mut gpu);
