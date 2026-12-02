@@ -152,6 +152,9 @@ pub(crate) struct Play {
     /// The title's executable. Without it: `game_scarlett_master.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
+    /// Hardware performance profile. Experimental profiles preserve rendering settings.
+    #[arg(long, default_value = "conventional", ignore_case = true, value_parser = ["conventional", "low", "balanced", "performance", "auto"])]
+    performance_profile: String,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
@@ -370,6 +373,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    let adapter_env = std::env::var("VICTORY_ADAPTER").ok();
+    let named = o.more.iter().rev().filter_map(|entry| entry.split_once('='))
+        .find(|(key, _)| key.trim() == "VICTORY_ADAPTER").map(|(_, value)| value.trim())
+        .or_else(|| saved("VICTORY_ADAPTER").filter(|name| !name.is_empty())).or(adapter_env.as_deref());
+    victory_hle::performance::apply(&o.performance_profile, named, &mut s);
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -812,10 +820,10 @@ const WARMUP_SECONDS: u32 = 10;
 
 /// The file that says this victory.exe (its bytes) had its warm-up start:
 /// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
-fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(program).ok()?;
-    let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
+fn executable_id(program: &Path) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(program).ok()?).ok()?;
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 /// What a start needs once its settings are in the environment.
@@ -893,9 +901,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
+    let build_id = executable_id(&program);
     if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
+        && let Some(mark) = build_id.as_ref().map(|id| home.join("warmed").join(&id[..16]))
         && !mark.exists()
     {
         println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
@@ -916,7 +925,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
+    let revision = option_env!("VICTORY_SOURCE_REVISION").or(option_env!("GITHUB_SHA")).unwrap_or("unknown");
+    let id = build_id.as_deref().unwrap_or("unknown");
+    std::fs::write(&log, format!("# console={console} build=release switches: {}\n# source_base={revision} exe_blake3={id}\n{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -949,6 +960,9 @@ fn quoted(text: &str) -> String {
 /// still win over them, as at every start. A preload is not asked again.
 fn restart_args(o: &Play, exe: &Path) -> String {
     let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
+    if o.performance_profile != "conventional" {
+        args.extend(["--performance-profile".to_owned(), o.performance_profile.clone()]);
+    }
     if o.series_s {
         args.push("--series-s".to_owned());
     }
@@ -983,6 +997,7 @@ mod tests {
     fn options() -> Play {
         Play {
             exe: None,
+            performance_profile: "conventional".into(),
             series_s: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
@@ -994,6 +1009,23 @@ mod tests {
             more: Vec::new(),
             preload: false,
         }
+    }
+
+    #[test]
+    fn profile_defaults_yield_to_menu_and_explicit_switches() {
+        let mut o = options();
+        let key = "VICTORY_RESIDENCY";
+        assert!(!settings(&o, &[], None).0.contains_key(key));
+        o.performance_profile = "balanced".into();
+        let menu = vec![(key.into(), "0".into())];
+        let initial = settings(&o, &[], None).0;
+        assert_eq!(initial[key], "1");
+        assert_eq!(initial["VICTORY_SCHEDULING_POLICY"], "auto");
+        assert_eq!(initial["VICTORY_PROFILE_SELECTED"], "balanced");
+        assert_eq!(settings(&o, &menu, None).0[key], "0");
+        o.more.push(format!("{key}=1"));
+        assert_eq!(settings(&o, &menu, None).0[key], "1");
+        assert!(restart_args(&o, Path::new("scene.exe")).contains("--performance-profile balanced"));
     }
 
     #[test]

@@ -76,6 +76,11 @@ fn err(e: windows::core::Error) -> String {
 /// pipelines are the card's that plays.
 /// None: no hardware adapter (the default device is made then).
 pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    hardware_adapter_named(std::env::var("VICTORY_ADAPTER").ok().as_deref())
+}
+
+/// Select with an explicit name before the play environment is installed.
+pub fn hardware_adapter_named(named: Option<&str>) -> Option<(IDXGIAdapter1, String, u64)> {
     // SAFETY: plain DXGI queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -90,7 +95,7 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
             let monitor = adapter.EnumOutputs(0).is_ok();
             all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64, monitor));
         }
-        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+        pick_adapter(all, named)
     }
 }
 
