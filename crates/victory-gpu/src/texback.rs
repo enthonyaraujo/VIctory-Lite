@@ -126,12 +126,44 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
+    allocation_bytes: u64,
     buffer: ID3D12Resource,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+// Totals since process start. A deferred publication may become stale
+// after recording, so admission and landing are observed independently.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static RECORDED: AtomicU64 = AtomicU64::new(0);
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static LIVE_PEAK: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn metrics() -> [u64; 6] {
+    [&REQUESTS, &RECORDED, &COMPLETED, &COPIED, &STALE, &PUBLISHED_BYTES].map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Readback buffers retained by recorded lists, including completed results
+/// until release/reset. These are allocation extents, not extra DXGI usage.
+pub(crate) fn retained() -> [u64; 4] {
+    [&LIVE, &LIVE_PEAK, &LIVE_BYTES, &BYTES_PEAK].map(|n| n.load(Ordering::Relaxed))
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        LIVE_BYTES.fetch_sub(self.allocation_bytes, Ordering::Relaxed);
+    }
 }
 
 impl Back {
@@ -142,6 +174,7 @@ impl Back {
 
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &crate::host::HostList, target: Target) -> Option<Back> {
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
     }
@@ -194,13 +227,17 @@ pub(crate) fn record(list: &crate::host::HostList, target: Target) -> Option<Bac
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    RECORDED.fetch_add(1, Ordering::Relaxed);
+    let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+    LIVE_PEAK.fetch_max(live, Ordering::Relaxed);
+    let bytes = LIVE_BYTES.fetch_add(total, Ordering::Relaxed) + total;
+    BYTES_PEAK.fetch_max(bytes, Ordering::Relaxed);
+    Some(Back { allocation_bytes: total, buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
+    COMPLETED.fetch_add(1, Ordering::Relaxed);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
@@ -242,6 +279,7 @@ pub(crate) fn land(back: &Back) {
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    PUBLISHED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");

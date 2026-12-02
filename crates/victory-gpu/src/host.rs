@@ -71,6 +71,7 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 mod retirement;
+mod readback;
 
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2813,6 +2814,8 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
+static COMPARE_INPUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -5291,9 +5294,13 @@ impl Host {
             picked: bool,
         }
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut input_ranges = 0;
+        let mut merged_ranges = 0;
         for (shadow, ranges) in &declared {
+            input_ranges += ranges.len() as u64;
             let mut sorted = ranges.clone();
             join_ranges(&mut sorted, std::iter::empty());
+            merged_ranges += sorted.len() as u64;
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in sorted {
                 let Some(span) = shadow.card_span(from, to) else {
@@ -5308,6 +5315,8 @@ impl Host {
                 });
             }
         }
+        COMPARE_INPUT[0].fetch_add(input_ranges, Ordering::Relaxed);
+        COMPARE_INPUT[1].fetch_add(merged_ranges, Ordering::Relaxed);
         for (shadow, from, len) in looked {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if twin && let Some(span) = shadow.card_span(*from, from + len) {
@@ -5672,9 +5681,10 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
-                }
+                let ranges = check.as_ref().map_or(&pieces, |c| &c.copies);
+                readback::record(&list, &buffer, ranges.iter().map(|(shadow, lo, hi, at)| {
+                    (&shadow.buffer, *lo as u64, *at, (*hi - *lo) as u64)
+                }));
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
@@ -5682,10 +5692,9 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    readback::wait(&fence, sent, event);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5697,10 +5706,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                readback::wait(&fence, sent, event);
                 Ok(after)
             })()
         };
@@ -5984,9 +5992,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
-                    }
+                    readback::record(list, fetched, pieces.iter().map(|&(i, lo, hi, at)| {
+                        (&plan.ranges[i].shadow.buffer, lo as u64, at, (hi - lo) as u64)
+                    }));
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
@@ -10864,6 +10872,12 @@ impl Meter {
                     frame = crate::frame::current(),
                     adaptive_memory = crate::residency::adaptive(),
                     residency = crate::residency::experimental(),
+                    texture_readback_requests_recorded_completed_published_stale_bytes_total = ?crate::texback::metrics(),
+                    texture_readback_live_peak_count_bytes = ?crate::texback::retained(),
+                    compare_input_merged_candidates_total = ?COMPARE_INPUT.each_ref().map(|n| n.load(Ordering::Relaxed)),
+                    readback_batch = readback::enabled(),
+                    readback_ranges_commands_bytes_total = ?readback::metrics(),
+                    readback_fence_ready_waits_us_total = ?readback::waits(),
                     card_budget_pool = card_budgets::enabled(),
                     card_create_resident = create_card_resident(),
                     pso_coalesce,
